@@ -37,6 +37,11 @@
 并在“设置 → 模型”顶部和窗口顶部提示「模型 A 已下线，已切换为 B」。列表拉取失败（网络、5xx、Key 无效）
 时不会据此更换任何模型。
 
+应用开着时，TokensAPI 新增或下线的模型也会自己出现在（或消失于）输入框的模型下拉里，不用重启：模型列表超过
+10 分钟就重新拉取（Key 已验证时后台定时一次；设置页读取时发现过期也会在后台刷新；设置页的刷新
+`?refresh=1` 不看间隔），列表有变化才写宿主路由，没变化不写任何设置。拉取失败保留现有列表。仍在列表里的当前
+模型不会被换掉；它本身被下线时按上面的规则处理。
+
 TokensAPI 列表里不是对话模型的条目不会加载（设置页下拉、输入框模型菜单、写给内核的模型列表、视觉模型候选
 都用同一份过滤后的列表）。先看接口声明：写了 `supported_endpoint_types` 的只留含对话接口的；再按名字分段
 （`-`、`_`、`.` 分隔，不区分大小写，不做子串匹配）排除：GPT（`gpt-` 开头）、Codex（`codex` 开头或含
@@ -136,7 +141,7 @@ agy                                                           # 浏览器完成�
 
 **DeepSeek Harness Desktop 用户不走 skill 流程**，本包就是原生 dsh 插件。在 PowerShell 中运行：
 
-当前包标识：`@tokens/dsh-model-manager@0.2.31`。
+当前包标识：`@tokens/dsh-model-manager@0.2.32`。
 
 ```powershell
 npx -y @deepseek-ai/dsh plugin --profile desktop add "github:TokensAPI/tokens_DshModelManager_code#main"

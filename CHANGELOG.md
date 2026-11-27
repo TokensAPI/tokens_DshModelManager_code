@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.32 - 2026-11-27
+
+- TokensAPI 新增或下线的模型不用重启就会出现在（或消失于）模型下拉里：列表超过 10 分钟自动重新拉取，没有变化时不写任何设置。
+- Models TokensAPI adds or retires now reach the model menu without a restart: the catalogue is fetched again once it is 10 minutes old (background timer, stale settings-page reads, and `?refresh=1` regardless of age), and an unchanged list writes nothing.
+- Tests: `REF-001`…`REF-011` (first read, no re-read while fresh, re-read when stale, forced refresh, timer interval, no timer after dispose or without a verified key, failure keeps the list, unchanged list writes nothing, a retired model leaves the list while a listed selection stays, a retired selection is replaced as since 0.2.29) and the real-Host case `HOST-041`, which serves a changed list from a local stand-in for TokensAPI and waits for the `llm-pi-ai` route and pi-ai to follow on their own.
+
 ## 0.2.31 - 2026-11-18
 
 - 视觉识别失败时自动重试 2 次，失败结果不再缓存。

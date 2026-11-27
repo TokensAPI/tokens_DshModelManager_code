@@ -40,6 +40,15 @@ and a notice ("Model A is no longer available; switched to B.") appears at the
 top of Settings → Models and as a banner at the top of the window. A catalogue
 fetch that fails (network, 5xx, rejected key) never changes a selection.
 
+Models TokensAPI adds or retires while Desktop stays open reach the composer's
+model menu without a restart: a catalogue older than 10 minutes is fetched again
+(on a background timer while the key is verified, behind a settings-page read
+that finds it stale, and regardless of age on the settings page's
+`?refresh=1`). The Host route is rewritten only when the list changed; an
+unchanged list writes no setting, and a failed fetch keeps the list held. A
+current model that is still listed is never switched; one that was retired is
+handled as above.
+
 Catalogue entries that are not conversation models are never loaded; the
 settings dropdowns, the composer, the models handed to the kernel and the vision
 candidates all use the same filtered list. An entry that declares
@@ -143,7 +152,7 @@ Pasting an image works two ways. **① Just paste.** On a text-only model the pa
 the built vision CLI, so GitHub installation does not run dependency lifecycle
 scripts or need a build allowlist:
 
-Current package identity: `@tokens/dsh-model-manager@0.2.31`.
+Current package identity: `@tokens/dsh-model-manager@0.2.32`.
 
 ```powershell
 npx -y @deepseek-ai/dsh plugin --profile desktop add "github:TokensAPI/tokens_DshModelManager_code#main"
