@@ -25,6 +25,7 @@
 // a contract.
 import assert from 'node:assert/strict';
 import { existsSync, realpathSync } from 'node:fs';
+import { createServer } from 'node:http';
 import { join, relative, resolve, sep } from 'node:path';
 import { test } from 'node:test';
 import {
@@ -1024,6 +1025,153 @@ test(
         );
         if (routeIds) assert.deepEqual(routeIds, expected);
         t.diagnostic(`order ${expected.join(' > ')}`);
+    },
+);
+
+/**
+ * A local stand-in for TokensAPI's `/models`, served over real HTTP on
+ * loopback. The list it serves can be changed while the Host runs.
+ * @param t - the case, so the server is always closed.
+ * @param ids - the model ids served first.
+ * @returns `{ origin, served, hits }`; `served.ids` is the live list.
+ */
+async function fakeTokensApi(t, ids) {
+    const served = { ids: [...ids] };
+    const hits = [];
+    const server = createServer((req, res) => {
+        hits.push(req.url);
+        if (
+            req.url !== '/v1/models' ||
+            req.headers.authorization !== 'Bearer synthetic-contract-key'
+        ) {
+            res.writeHead(404).end();
+            return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(
+            JSON.stringify({
+                object: 'list',
+                data: served.ids.map((id) => ({
+                    id,
+                    object: 'model',
+                    created: 1626777600,
+                    owned_by: 'custom',
+                    supported_endpoint_types: ['openai'],
+                })),
+            }),
+        );
+    });
+    await new Promise((listening) => server.listen(0, '127.0.0.1', listening));
+    t.after(() => new Promise((closed) => server.close(closed)));
+    return { origin: `http://127.0.0.1:${server.address().port}`, served, hits };
+}
+
+test(
+    'HOST-041 a model TokensAPI adds or retires reaches the kernel route on its own, once the list is stale',
+    options,
+    async (t) => {
+        // T0116. The plugin used to read the TokensAPI catalogue only while it
+        // held none, so a model added on TokensAPI never reached the composer's
+        // dropdown until Desktop restarted. Now the list is read again once it
+        // is older than the refresh interval, by a timer, and the change goes
+        // through the route write the Host's model directory refreshes on. The
+        // interval is ten minutes; this case shortens it through the test hook
+        // and changes nothing else. TokensAPI is a local HTTP stand-in: every
+        // read of the real endpoint is redirected to it, anything else fails.
+        const host = await liveHost(t);
+        const manager = host.plugin.__modelManager;
+        const previousAge = manager.setCatalogMaxAgeMs(400);
+        t.after(() => manager.setCatalogMaxAgeMs(previousAge));
+        const RETIRED = 'qwen3-vl-plus';
+        const ADDED = 'kimi-k3';
+        const api = await fakeTokensApi(t, [
+            MAIN_MODEL,
+            'deepseek-v4-flash',
+            'qwen3.8-flash-next',
+            RETIRED,
+        ]);
+        const official = `${host.plugin.TOKENSAPI.baseURL}/`;
+        const elsewhere = [];
+        globalThis.fetch = async (url, init) => {
+            const target = String(url);
+            if (!target.startsWith(official)) {
+                elsewhere.push(target);
+                throw new Error(`no request may leave this case: ${target}`);
+            }
+            return host.hostFetch(`${api.origin}/v1/${target.slice(official.length)}`, init);
+        };
+        const key = 'synthetic-contract-key';
+        await host.ctx.credentials.set('TOKENSAPI_API_KEY', key);
+        await host.ctx.credentials.set(
+            'TOKENSAPI_API_KEY_VERIFIED_SHA256',
+            manager.managedCredentialFingerprint(key),
+        );
+        const routeIds = () =>
+            host.ctx.settings
+                .describe()
+                .find((row) => row?.ns === 'llm-pi-ai')
+                ?.value?.providers?.[UPSTREAM]?.models?.map((model) => model.id) ?? [];
+        const offered = async () =>
+            (await hostRequest(host, '/tokens/model-manager')).body?.models?.map(
+                (model) => model.id,
+            ) ?? [];
+        await until('the first catalogue read to reach the plugin', async () =>
+            (await offered()).includes(RETIRED),
+        );
+        if (host.line !== '0.1') {
+            await until('the first catalogue to reach the route', () =>
+                routeIds().includes(RETIRED),
+            );
+            assert.ok(!routeIds().includes(ADDED));
+        }
+        const firstReads = api.hits.length;
+
+        // TokensAPI adds one model and retires another. Nobody asks for a
+        // refresh: no settings page, no `?refresh=1`, no credential event.
+        api.served.ids = [MAIN_MODEL, 'deepseek-v4-flash', 'qwen3.8-flash-next', ADDED];
+        if (host.line !== '0.1') {
+            await until(
+                'the refreshed catalogue to reach the route',
+                () => routeIds().includes(ADDED) && !routeIds().includes(RETIRED),
+                500,
+            );
+            assert.equal(routeIds()[0], MAIN_MODEL);
+            // The Host's own model directory reads the route; pi-ai resolves
+            // the new model and no longer knows the retired one.
+            const signal = new AbortController().signal;
+            await until('pi-ai to serve the added model', async () => {
+                try {
+                    await host.ctx.llm.resolveModelInfo(UPSTREAM, ADDED, signal);
+                    return true;
+                } catch {
+                    return false;
+                }
+            });
+            await assert.rejects(
+                () => host.ctx.llm.resolveModelInfo(UPSTREAM, RETIRED, signal),
+                (error) => error?.code === 'UNKNOWN_MODEL',
+            );
+        }
+        await until('the settings list to follow', async () => {
+            const ids = await offered();
+            return ids.includes(ADDED) && !ids.includes(RETIRED);
+        });
+        assert.ok(api.hits.length > firstReads, 'the stand-in served the refresh');
+        // The selection was listed throughout: it stays, with no notice.
+        const status = (await hostRequest(host, '/tokens/model-manager')).body;
+        assert.equal(status.mainModel, MAIN_MODEL);
+        assert.equal(status.modelNotice, undefined);
+        const selection =
+            typeof host.ctx.agentDefaultModel?.currentSelection === 'function'
+                ? await host.ctx.agentDefaultModel.currentSelection()
+                : host.ctx.settings.describe().find((row) => row?.ns === 'agent-default-model')
+                      ?.value;
+        assert.equal(selection?.model, MAIN_MODEL);
+        assert.deepEqual(elsewhere, []);
+        // The route reaches the settings service before the refresh has saved
+        // the Host default; let it finish before the Host is disposed under it.
+        await manager.catalogRefreshSettled();
+        t.diagnostic(`reads served=${api.hits.length}; route ${routeIds().join(', ')}`);
     },
 );
 

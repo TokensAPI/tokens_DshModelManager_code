@@ -4479,3 +4479,316 @@ describe('models TokensAPI no longer offers (T0064)', () => {
         );
     });
 });
+
+describe('catalogue refresh while Desktop stays open (T0116)', () => {
+    type Saved = Record<string, unknown>;
+    type Selection = { provider: string; model: string };
+    const MAX_AGE = __modelManager.catalogMaxAgeMs as number;
+    const BASE = ['deepseek-v4-flash-vision-exp', 'deepseek-v4-flash', 'qwen3.8-flash-next'];
+    const chat = (id: string) => ({ id, supported_endpoint_types: ['openai'] });
+
+    afterEach(() => {
+        vi.useRealTimers();
+        vi.unstubAllGlobals();
+        vi.restoreAllMocks();
+    });
+
+    /**
+     * A started plugin on a verified key whose TokensAPI catalogue is
+     * `served.ids`. The catalogue stub is also the global fetch, because the
+     * timer's read has no caller to hand one to.
+     */
+    function started(saved: Saved = {}, { timer = true, verified = true } = {}) {
+        const credential = credentialHarness('tk-refresh', verified);
+        const served = { ids: [...BASE], fail: false };
+        const reads: string[] = [];
+        const request = vi.fn(async (url: string) => {
+            reads.push(String(url));
+            if (served.fail) return { status: 503, json: async () => ({}) };
+            return { status: 200, json: async () => ({ data: served.ids.map(chat) }) };
+        });
+        vi.stubGlobal('fetch', request);
+        const values = new Map<string, Record<string, unknown>>([
+            [TOKENSAPI.settingsNamespace, { baseURL: TOKENSAPI.baseURL, ...saved }],
+            [TOKENSAPI.llmSettingsNamespace, { providers: {} }],
+        ]);
+        const writes: Array<[string, Saved]> = [];
+        const selections: Selection[] = [];
+        const settings = {
+            register: (namespace: string, _schema: unknown, options?: { base?: Saved }) => {
+                if (!values.has(namespace)) values.set(namespace, { ...(options?.base ?? {}) });
+                return { get: () => values.get(namespace) };
+            },
+            get: (namespace: string) => values.get(namespace),
+            update: async (namespace: string, patch: Saved) => {
+                writes.push([namespace, patch]);
+                values.set(namespace, { ...(values.get(namespace) ?? {}), ...patch });
+            },
+        };
+        const disposers: Array<() => void> = [];
+        const ctx: Record<string, unknown> = {
+            ...credential.ctx,
+            tools: { register: () => {} },
+            inject: (services: string[], callback: (scope: Record<string, unknown>) => void) => {
+                if (services.includes('settings')) callback({ settings });
+                if (services.includes('agentDefaultModel')) {
+                    callback({
+                        agentDefaultModel: {
+                            saveSelection: async (selection: Selection) => {
+                                selections.push(selection);
+                            },
+                        },
+                    });
+                }
+            },
+        };
+        if (timer) {
+            ctx.effect = (execute: () => unknown) => {
+                const dispose = execute();
+                if (typeof dispose === 'function') disposers.push(dispose as () => void);
+            };
+        }
+        apply(ctx, { visionProvider: false, settingsCard: false, pasteToPath: false });
+        const route = () =>
+            (
+                values.get(TOKENSAPI.llmSettingsNamespace) as {
+                    providers: { tokensapi?: { models: Array<{ id: string }> } };
+                }
+            ).providers.tokensapi?.models.map((model) => model.id);
+        const status = (options?: Saved) =>
+            __modelManager.modelManagerStatus(ctx, request, options) as Promise<{
+                mainModel: string;
+                models: Array<{ id: string }>;
+                modelNotice?: { changes: Array<Record<string, string>> };
+                modelListError?: string;
+            }>;
+        const dispose = () => {
+            for (const stop of disposers.splice(0)) stop();
+        };
+        return { ctx, served, reads, writes, selections, route, status, dispose, request };
+    }
+
+    /** Let a background read and the writes it makes land. */
+    async function settle() {
+        for (let pass = 0; pass < 5; pass++) {
+            await vi.advanceTimersByTimeAsync(0);
+            await __modelManager.catalogRefreshSettled();
+        }
+    }
+
+    it('reads the catalogue once, and not again while it is fresh', async () => {
+        vi.useFakeTimers();
+        const run = started({}, { timer: false });
+        await run.status();
+        expect(run.reads).toHaveLength(1);
+        vi.advanceTimersByTime(MAX_AGE - 1000);
+        await run.status();
+        await run.status({ refreshModels: false });
+        expect(run.reads).toHaveLength(1);
+    });
+
+    it('reads it again once it is older than the interval, and a new model reaches the route', async () => {
+        vi.useFakeTimers();
+        const run = started({}, { timer: false });
+        await run.status();
+        expect(run.route()).not.toContain('kimi-k3');
+        run.served.ids.push('kimi-k3');
+        vi.advanceTimersByTime(MAX_AGE);
+        const status = await run.status();
+        expect(run.reads).toHaveLength(2);
+        expect(status.models.map((model) => model.id)).toContain('kimi-k3');
+        expect(run.route()).toContain('kimi-k3');
+        // A read that may not fetch stays local, however old the list.
+        vi.advanceTimersByTime(MAX_AGE);
+        await run.status({ refreshModels: false });
+        expect(run.reads).toHaveLength(2);
+    });
+
+    it('reads it whatever its age on ?refresh=1, and behind a plain read once it is stale', async () => {
+        vi.useFakeTimers();
+        const run = started({}, { timer: false });
+        let handler: CallableFunction = () => {};
+        __modelManager.registerModelManagerRoute(
+            {
+                webServer: {
+                    register: (registered: { handler: CallableFunction }) => {
+                        handler = registered.handler;
+                    },
+                },
+            },
+            run.ctx,
+        );
+        const read = async (url: string) => {
+            let result: { models?: Array<{ id: string }> } = {};
+            const req = Object.assign(new EventEmitter(), {
+                method: 'GET',
+                url,
+                headers: { host: '127.0.0.1:43120' },
+            });
+            const res = Object.assign(new EventEmitter(), {
+                writeHead: vi.fn(),
+                end: (text: string) => {
+                    result = JSON.parse(text);
+                },
+            });
+            await handler(req, res);
+            return result;
+        };
+        await read('/tokens/model-manager?refresh=1');
+        expect(run.reads).toHaveLength(1);
+        await read('/tokens/model-manager?refresh=1');
+        expect(run.reads).toHaveLength(2);
+        // Fresh: a plain read answers from the list held.
+        await read('/tokens/model-manager');
+        await settle();
+        expect(run.reads).toHaveLength(2);
+        // Stale: the plain read still answers at once, with the list held, and
+        // the list is read again after the answer has gone.
+        run.served.ids.push('kimi-k3');
+        vi.advanceTimersByTime(MAX_AGE);
+        const answered = await read('/tokens/model-manager');
+        expect(answered.models?.map((model) => model.id)).not.toContain('kimi-k3');
+        await settle();
+        expect(run.reads).toHaveLength(3);
+        expect(run.route()).toContain('kimi-k3');
+    });
+
+    it('refreshes on a timer while the key is verified, and stops when the plugin is disposed', async () => {
+        vi.useFakeTimers();
+        const run = started();
+        await run.status();
+        expect(run.reads).toHaveLength(1);
+        run.served.ids.push('kimi-k3');
+        await vi.advanceTimersByTimeAsync(MAX_AGE - 1000);
+        expect(run.reads).toHaveLength(1);
+        await vi.advanceTimersByTimeAsync(1000);
+        await settle();
+        expect(run.reads).toHaveLength(2);
+        expect(run.route()).toContain('kimi-k3');
+        // Every read re-arms it, so it keeps going.
+        await vi.advanceTimersByTimeAsync(MAX_AGE);
+        await settle();
+        expect(run.reads).toHaveLength(3);
+        run.dispose();
+        await vi.advanceTimersByTimeAsync(MAX_AGE * 3);
+        await settle();
+        expect(run.reads).toHaveLength(3);
+    });
+
+    it('arms no timer and reads nothing without a verified key', async () => {
+        vi.useFakeTimers();
+        const run = started({}, { verified: false });
+        await run.status();
+        await vi.advanceTimersByTimeAsync(MAX_AGE * 3);
+        expect(run.reads).toHaveLength(0);
+        expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('stops the timer once TokensAPI rejects the key', async () => {
+        vi.useFakeTimers();
+        const run = started();
+        await run.status();
+        run.request.mockImplementation(async (url: string) => {
+            run.reads.push(String(url));
+            return { status: 401, json: async () => ({}) };
+        });
+        await vi.advanceTimersByTimeAsync(MAX_AGE);
+        await settle();
+        expect(run.reads).toHaveLength(2);
+        await vi.advanceTimersByTimeAsync(MAX_AGE * 3);
+        expect(run.reads).toHaveLength(2);
+    });
+
+    it('uses an unref’d timer, so it never keeps the process alive', async () => {
+        const timers: Array<{ delay: number | undefined; handle: NodeJS.Timeout }> = [];
+        const realSetTimeout = globalThis.setTimeout;
+        vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
+            callback: () => void,
+            delay?: number,
+        ) => {
+            const handle = realSetTimeout(callback, delay);
+            timers.push({ delay, handle });
+            return handle;
+        }) as typeof setTimeout);
+        const run = started();
+        await run.status();
+        const armed = timers.filter((timer) => timer.delay === MAX_AGE);
+        expect(armed).toHaveLength(1);
+        expect(armed[0].handle.hasRef()).toBe(false);
+        run.dispose();
+    });
+
+    it('keeps the list it holds when a refresh fails, and reports only a requested one', async () => {
+        vi.useFakeTimers();
+        const run = started({}, { timer: false });
+        await run.status();
+        const before = run.route();
+        run.served.fail = true;
+        vi.advanceTimersByTime(MAX_AGE);
+        const stale = await run.status();
+        expect(run.reads).toHaveLength(2);
+        expect(stale.modelListError).toBeUndefined();
+        expect(stale.models.map((model) => model.id)).toEqual(expect.arrayContaining(BASE));
+        expect(run.route()).toEqual(before);
+        const requested = await run.status({ forceModels: true });
+        expect(requested.modelListError).toBeTruthy();
+        expect(run.route()).toEqual(before);
+        // Still stale: the next read tries again.
+        run.served.fail = false;
+        run.served.ids.push('kimi-k3');
+        await run.status();
+        expect(run.reads).toHaveLength(4);
+        expect(run.route()).toContain('kimi-k3');
+    });
+
+    it('writes nothing and saves no selection when the list has not changed', async () => {
+        vi.useFakeTimers();
+        const run = started({}, { timer: false });
+        await run.status();
+        const writes = run.writes.length;
+        const selections = run.selections.length;
+        vi.advanceTimersByTime(MAX_AGE);
+        await run.status();
+        await run.status({ forceModels: true });
+        expect(run.reads).toHaveLength(3);
+        expect(run.writes).toHaveLength(writes);
+        expect(run.selections).toHaveLength(selections);
+    });
+
+    it('drops a retired model from the list and keeps the selected model that is still listed', async () => {
+        vi.useFakeTimers();
+        const run = started({ mainModel: 'deepseek-v4-flash' }, { timer: false });
+        run.served.ids.push('qwen3-vl-plus');
+        await run.status();
+        expect(run.route()).toContain('qwen3-vl-plus');
+        run.served.ids = run.served.ids.filter((id) => id !== 'qwen3-vl-plus');
+        vi.advanceTimersByTime(MAX_AGE);
+        const status = await run.status();
+        expect(status.mainModel).toBe('deepseek-v4-flash');
+        expect(status.modelNotice).toBeUndefined();
+        expect(status.models.map((model) => model.id)).not.toContain('qwen3-vl-plus');
+        expect(run.route()).not.toContain('qwen3-vl-plus');
+        expect(run.route()?.[0]).toBe('deepseek-v4-flash');
+        expect(run.selections.at(-1)).toMatchObject({ model: 'deepseek-v4-flash' });
+    });
+
+    it('replaces a selected model the refreshed list no longer carries, as since 0.2.29, and says so', async () => {
+        vi.useFakeTimers();
+        const run = started({ mainModel: 'deepseek-v4-flash' }, { timer: false });
+        await run.status();
+        run.served.ids = run.served.ids.filter((id) => id !== 'deepseek-v4-flash');
+        vi.advanceTimersByTime(MAX_AGE);
+        const status = await run.status();
+        expect(status.mainModel).toBe('deepseek-v4-flash-vision-exp');
+        expect(status.modelNotice?.changes).toEqual([
+            expect.objectContaining({
+                kind: 'main',
+                from: 'deepseek-v4-flash',
+                to: 'deepseek-v4-flash-vision-exp',
+                reason: 'offline',
+            }),
+        ]);
+        expect(run.route()).not.toContain('deepseek-v4-flash');
+        expect(run.selections.at(-1)).toMatchObject({ model: 'deepseek-v4-flash-vision-exp' });
+    });
+});
