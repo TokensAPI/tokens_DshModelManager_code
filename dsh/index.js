@@ -267,7 +267,7 @@ export const TOKENSAPI = Object.freeze({
   providerId: 'tokensapi',
   agentProviderId: 'modlens-tokensapi',
   baseURL: 'https://tokensapi.ai/v1',
-  mainModel: 'deepseek-v4-flash-vision-exp',
+  mainModel: 'deepseek-v4.1-flash',
   visionModel: 'qwen3.8-flash-next',
 })
 
@@ -3134,6 +3134,10 @@ const KNOWN_MODEL_CAPACITIES = Object.freeze({
   // The vision preview of the same model: same family, same price tier on
   // TokensAPI's public pricing, and the catalogue publishes no limits for it.
   'deepseek-v4-flash-vision-exp': Object.freeze({ contextWindow: 262144, maxTokens: 32768 }),
+  // The default since 0.2.32, successor of deepseek-v4-flash (retired on
+  // TokensAPI 2026-11-27); recorded with the family's limits until the
+  // catalogue publishes its own context_length, which then wins.
+  'deepseek-v4.1-flash': Object.freeze({ contextWindow: 262144, maxTokens: 32768 }),
 })
 
 function normalizeModelId(value, fallback) {

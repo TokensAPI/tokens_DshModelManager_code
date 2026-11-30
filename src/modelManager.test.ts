@@ -415,6 +415,16 @@ describe('offline fallback and complete catalog deadlines', () => {
 
 const API_MODELS = [
     {
+        // The product default since 0.2.32. Reads images natively by the
+        // plugin's capability table (the catalogue declares no modalities).
+        id: 'deepseek-v4.1-flash',
+        name: 'DeepSeek V4.1 Flash',
+        ownedBy: 'deepseek',
+        endpointTypes: ['openai', 'openai-response', 'anthropic'],
+        contextWindow: 262144,
+        maxTokens: 32768,
+    },
+    {
         id: 'deepseek-v4-flash',
         name: 'DeepSeek V4 Flash',
         ownedBy: 'deepseek',
@@ -423,8 +433,8 @@ const API_MODELS = [
         maxTokens: 32768,
     },
     {
-        // The product default since 0.2.29. Its image support comes from the
-        // plugin's own capability table (the catalogue declares no modalities).
+        // The product default from 0.2.29 to 0.2.31. Its image support comes
+        // from the plugin's own capability table.
         id: 'deepseek-v4-flash-vision-exp',
         name: 'DeepSeek V4 Flash Vision (Experimental)',
         ownedBy: 'deepseek',
@@ -476,7 +486,7 @@ function mainFirst<T extends { id: string }>(models: T[], id: string) {
 
 // gpt-* is listed by TokensAPI but kept out by default (allowGptModels: false);
 // the tests that exercise its Responses-only route turn the switch on.
-const PUBLIC_API_MODELS = mainFirst(gptAware(false), 'deepseek-v4-flash-vision-exp');
+const PUBLIC_API_MODELS = mainFirst(gptAware(false), 'deepseek-v4.1-flash');
 
 function gptAware(allowGpt: boolean) {
     return API_MODELS.filter((model) => allowGpt || !model.id.startsWith('gpt-')).map(
@@ -503,6 +513,7 @@ function publicApiModel(model: (typeof API_MODELS)[number]) {
         api: protocols[0].id,
         protocols,
         visionMode: [
+            'deepseek-v4.1-flash',
             'deepseek-v4-flash-vision-exp',
             'qwen3.6-35b-a3b',
             'qwen3.8-flash-next',
@@ -651,10 +662,10 @@ describe('TokensAPI credential gate: 50 positive cases', () => {
                 channel: 'tokensapi',
                 // The default reads images itself, so it takes the direct
                 // route rather than the vision-bridge wrapper.
-                mainModel: 'deepseek-v4-flash-vision-exp',
+                mainModel: 'deepseek-v4.1-flash',
                 api: 'openai-completions',
                 mainProvider: 'tokensapi',
-                activeMainModel: 'deepseek-v4-flash-vision-exp',
+                activeMainModel: 'deepseek-v4.1-flash',
                 visionMode: 'native',
                 visionModel: 'qwen3.8-flash-next',
                 models: PUBLIC_API_MODELS,
@@ -1472,7 +1483,7 @@ describe('independent fallback route', () => {
             ),
         ).resolves.toMatchObject({
             channel: 'official',
-            mainModel: 'deepseek-v4-flash-vision-exp',
+            mainModel: 'deepseek-v4.1-flash',
             activeMainModel: 'deepseek-reasoner',
             mainProvider: DEEPSEEK_OFFICIAL.providerId,
             official: { mainModel: 'deepseek-reasoner' },
@@ -3565,6 +3576,7 @@ describe('TokensAPI model discovery and selection', () => {
         // is what made cross-protocol models unselectable.
         expect(managedModels?.map((model) => model.id)).toEqual([
             'deepseek-v3.2',
+            'deepseek-v4.1-flash',
             'deepseek-v4-flash',
             'deepseek-v4-flash-vision-exp',
             'qwen3.8-flash-next',
@@ -3706,23 +3718,28 @@ describe('models TokensAPI no longer offers (T0064)', () => {
         ['an empty catalogue', async () => ({ status: 200, json: async () => ({ data: [] }) })],
     ];
 
-    it('ships deepseek-v4-flash-vision-exp as the default, read natively with known limits', () => {
-        expect(TOKENSAPI.mainModel).toBe('deepseek-v4-flash-vision-exp');
+    it('ships deepseek-v4.1-flash as the default, read natively with known limits', () => {
+        expect(TOKENSAPI.mainModel).toBe('deepseek-v4.1-flash');
         expect(TOKENSAPI.visionModel).toBe('qwen3.8-flash-next');
-        expect(__modelManager.managedVisionMode({ id: 'deepseek-v4-flash-vision-exp' })).toBe(
-            'native',
-        );
-        // The text model of the same name keeps the bridge.
+        // Both read images themselves; the vision-exp preview stays native.
+        for (const id of ['deepseek-v4.1-flash', 'deepseek-v4-flash-vision-exp']) {
+            expect(__modelManager.managedVisionMode({ id })).toBe('native');
+            expect(__modelManager.managedModelContextWindow({ id })).toBe(262144);
+            expect(__modelManager.managedModelMaxTokens({ id })).toBe(32768);
+        }
+        // The text models next to it keep the bridge: the v4.1 pattern must
+        // not reach deepseek-v4-flash or deepseek-v4-pro.
         expect(__modelManager.managedVisionMode({ id: 'deepseek-v4-flash' })).toBe('bridge');
-        expect(
-            __modelManager.managedModelContextWindow({ id: 'deepseek-v4-flash-vision-exp' }),
-        ).toBe(262144);
-        expect(__modelManager.managedModelMaxTokens({ id: 'deepseek-v4-flash-vision-exp' })).toBe(
-            32768,
+        expect(__modelManager.managedVisionMode({ id: 'deepseek-v4-pro' })).toBe('bridge');
+        expect(__modelManager.managedVisionMode({ id: 'deepseek-v4.1-pro' })).toBe('native');
+        // The user's own choice for the model still wins over the table.
+        expect(__modelManager.managedVisionMode({ id: 'deepseek-v4.1-flash' }, 'bridge')).toBe(
+            'bridge',
         );
         const patch = fs.readFileSync(path.join(__dirname, '..', 'cordis.patch.yml'), 'utf-8');
-        expect(patch).toContain('model: deepseek-v4-flash-vision-exp');
-        expect(patch).toContain('- id: deepseek-v4-flash-vision-exp');
+        expect(patch).toContain('model: deepseek-v4.1-flash');
+        expect(patch).toContain('- id: deepseek-v4.1-flash');
+        expect(patch).not.toContain('deepseek-v4-flash-vision-exp');
         expect(patch).not.toMatch(/model: deepseek-v4-flash\s*$/m);
     });
 
@@ -3730,14 +3747,14 @@ describe('models TokensAPI no longer offers (T0064)', () => {
         const { ctx, selections } = startWith({});
         const status = await __modelManager.modelManagerStatus(ctx, VALID_RESPONSE);
         expect(status).toMatchObject({
-            mainModel: 'deepseek-v4-flash-vision-exp',
+            mainModel: 'deepseek-v4.1-flash',
             mainProvider: TOKENSAPI.providerId,
             visionMode: 'native',
         });
         expect(status.modelNotice).toBeUndefined();
         expect(selections.at(-1)).toEqual({
             provider: TOKENSAPI.providerId,
-            model: 'deepseek-v4-flash-vision-exp',
+            model: 'deepseek-v4.1-flash',
         });
     });
 
@@ -3749,27 +3766,25 @@ describe('models TokensAPI no longer offers (T0064)', () => {
         const status = await __modelManager.modelManagerStatus(ctx, VALID_RESPONSE);
 
         expect(status).toMatchObject({
-            mainModel: 'deepseek-v4-flash-vision-exp',
-            activeMainModel: 'deepseek-v4-flash-vision-exp',
+            mainModel: 'deepseek-v4.1-flash',
+            activeMainModel: 'deepseek-v4.1-flash',
             mainProvider: TOKENSAPI.providerId,
             modelNotice: {
                 id: expect.any(String),
-                changes: [
-                    { kind: 'main', from: 'retired-model-a', to: 'deepseek-v4-flash-vision-exp' },
-                ],
+                changes: [{ kind: 'main', from: 'retired-model-a', to: 'deepseek-v4.1-flash' }],
             },
         });
         // Host default and the manager's own copy both moved: no dropdown
         // showing A while the kernel fails on it.
         expect(selections.at(-1)).toEqual({
             provider: TOKENSAPI.providerId,
-            model: 'deepseek-v4-flash-vision-exp',
+            model: 'deepseek-v4.1-flash',
         });
         expect(selections.slice(beforeRefresh).map((selection) => selection.model)).not.toContain(
             'retired-model-a',
         );
         expect(values.get(TOKENSAPI.settingsNamespace)).toMatchObject({
-            mainModel: 'deepseek-v4-flash-vision-exp',
+            mainModel: 'deepseek-v4.1-flash',
         });
         // The route the kernel resolves models from no longer carries A.
         const route = (
@@ -3777,7 +3792,7 @@ describe('models TokensAPI no longer offers (T0064)', () => {
                 providers: { tokensapi: { models: Array<{ id: string }> } };
             }
         ).providers.tokensapi;
-        expect(route.models[0].id).toBe('deepseek-v4-flash-vision-exp');
+        expect(route.models[0].id).toBe('deepseek-v4.1-flash');
         expect(route.models.map((model) => model.id)).not.toContain('retired-model-a');
         // The settings selector no longer offers A as if it were current.
         expect(status.models.map((model: { id: string }) => model.id)).not.toContain(
@@ -3854,10 +3869,10 @@ describe('models TokensAPI no longer offers (T0064)', () => {
             VALID_RESPONSE,
         );
         expect(status).toMatchObject({
-            mainModel: 'deepseek-v4-flash-vision-exp',
+            mainModel: 'deepseek-v4.1-flash',
             modelNotice: { changes: [{ kind: 'main', from: 'retired-model-a' }] },
         });
-        expect(selections.at(-1)).toMatchObject({ model: 'deepseek-v4-flash-vision-exp' });
+        expect(selections.at(-1)).toMatchObject({ model: 'deepseek-v4.1-flash' });
     });
 
     it('keeps a model that is still listed, without a notice', async () => {
@@ -3905,7 +3920,7 @@ describe('models TokensAPI no longer offers (T0064)', () => {
             {
                 kind: 'main',
                 from: 'retired-model-a',
-                to: 'deepseek-v4-flash-vision-exp',
+                to: 'deepseek-v4.1-flash',
                 reason: 'offline',
             },
             { kind: 'vision', from: 'retired-vision', to: 'qwen3.8-flash-next', reason: 'offline' },
@@ -4140,6 +4155,7 @@ describe('models TokensAPI no longer offers (T0064)', () => {
                 'qwen3-embedding',
                 'qwen3-asr',
                 'startlux-27b',
+                'deepseek-v4.1-flash',
                 'deepseek-v4-flash-vision-exp',
                 'qwen3.8-flash-next',
                 'kimi-k3',
@@ -4150,14 +4166,14 @@ describe('models TokensAPI no longer offers (T0064)', () => {
         const { ctx, selections, values } = startWith({ mainModel: 'gpt-6-sol' });
         const status = await __modelManager.modelManagerStatus(ctx, userCatalog());
         expect(status).toMatchObject({
-            mainModel: 'deepseek-v4-flash-vision-exp',
-            activeMainModel: 'deepseek-v4-flash-vision-exp',
+            mainModel: 'deepseek-v4.1-flash',
+            activeMainModel: 'deepseek-v4.1-flash',
             modelNotice: {
                 changes: [
                     {
                         kind: 'main',
                         from: 'gpt-6-sol',
-                        to: 'deepseek-v4-flash-vision-exp',
+                        to: 'deepseek-v4.1-flash',
                         reason: 'filtered',
                     },
                 ],
@@ -4165,13 +4181,18 @@ describe('models TokensAPI no longer offers (T0064)', () => {
         });
         expect(selections.at(-1)).toEqual({
             provider: TOKENSAPI.providerId,
-            model: 'deepseek-v4-flash-vision-exp',
+            model: 'deepseek-v4.1-flash',
         });
         expect(values.get(TOKENSAPI.settingsNamespace)).toMatchObject({
-            mainModel: 'deepseek-v4-flash-vision-exp',
+            mainModel: 'deepseek-v4.1-flash',
         });
         // Neither the settings selector nor the route the composer reads offers them.
-        const offered = ['deepseek-v4-flash-vision-exp', 'qwen3.8-flash-next', 'kimi-k3'];
+        const offered = [
+            'deepseek-v4.1-flash',
+            'deepseek-v4-flash-vision-exp',
+            'qwen3.8-flash-next',
+            'kimi-k3',
+        ];
         expect(status.models.map((model: { id: string }) => model.id).sort()).toEqual(
             offered.sort(),
         );
@@ -4484,7 +4505,7 @@ describe('catalogue refresh while Desktop stays open (T0116)', () => {
     type Saved = Record<string, unknown>;
     type Selection = { provider: string; model: string };
     const MAX_AGE = __modelManager.catalogMaxAgeMs as number;
-    const BASE = ['deepseek-v4-flash-vision-exp', 'deepseek-v4-flash', 'qwen3.8-flash-next'];
+    const BASE = ['deepseek-v4.1-flash', 'deepseek-v4-flash', 'qwen3.8-flash-next'];
     const chat = (id: string) => ({ id, supported_endpoint_types: ['openai'] });
 
     afterEach(() => {
@@ -4779,16 +4800,16 @@ describe('catalogue refresh while Desktop stays open (T0116)', () => {
         run.served.ids = run.served.ids.filter((id) => id !== 'deepseek-v4-flash');
         vi.advanceTimersByTime(MAX_AGE);
         const status = await run.status();
-        expect(status.mainModel).toBe('deepseek-v4-flash-vision-exp');
+        expect(status.mainModel).toBe('deepseek-v4.1-flash');
         expect(status.modelNotice?.changes).toEqual([
             expect.objectContaining({
                 kind: 'main',
                 from: 'deepseek-v4-flash',
-                to: 'deepseek-v4-flash-vision-exp',
+                to: 'deepseek-v4.1-flash',
                 reason: 'offline',
             }),
         ]);
         expect(run.route()).not.toContain('deepseek-v4-flash');
-        expect(run.selections.at(-1)).toMatchObject({ model: 'deepseek-v4-flash-vision-exp' });
+        expect(run.selections.at(-1)).toMatchObject({ model: 'deepseek-v4.1-flash' });
     });
 });

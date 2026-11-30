@@ -18,8 +18,8 @@
         baseURL: https://tokensapi.ai/v1
         defaultContextWindow: 262144
         models:
-          - id: deepseek-v4-flash-vision-exp
-            name: DeepSeek V4 Flash Vision (Experimental)
+          - id: deepseek-v4.1-flash
+            name: DeepSeek V4.1 Flash
             input: [text, image]
             contextWindow: 262144
             maxTokens: 32768
@@ -27,7 +27,7 @@
 - id: agent-default-model
   config:
     provider: modlens-tokensapi
-    model: deepseek-v4-flash-vision-exp
+    model: deepseek-v4.1-flash
 
 - insert:
     - id: tokens-model-manager

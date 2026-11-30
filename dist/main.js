@@ -35,6 +35,9 @@ const BUILTIN_VISION_MODEL_PATTERNS = Object.freeze([
   "minimax-m3*",
   "deepseek-vl*",
   "deepseek-v4-flash-vision*",
+  // Verified on TokensAPI 2026-11-30: reads images itself. The dot keeps it
+  // apart from the text-only deepseek-v4-flash / deepseek-v4-pro entries.
+  "deepseek-v4.1*",
   "deepseek-ocr*",
   "janus*",
   "pixtral*",

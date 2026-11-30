@@ -27,7 +27,7 @@
 </p>
 
 本插件是面向 DSH Desktop 的 TokensAPI 产品层：隐藏 DSH 官方模型入口和通用提供方编辑器，固定接口
-`https://tokensapi.ai/v1`。主模型默认 `deepseek-v4-flash-vision-exp`（原生看图，不经视觉桥接），
+`https://tokensapi.ai/v1`。主模型默认 `deepseek-v4.1-flash`（原生看图，不经视觉桥接），
 视觉模型默认 `qwen3.8-flash-next`（主模型不能看图时用来读图）；验证 API Key 后，两者都可以在“设置 → 模型”从 TokensAPI
 `GET /v1/models` 返回的实时列表中独立选择。Key 由 DSH 凭据服务保存，不会写入仓库、模型配置、
 常规状态响应或日志；只有用户明确点击“显示”或“复制”时，设置页才会读取它。

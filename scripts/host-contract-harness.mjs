@@ -100,7 +100,7 @@ export const ONE_PIXEL_PNG = Buffer.from(
 );
 
 /** The product's own model ids, so a case reads what the shipped patch pins. */
-export const MAIN_MODEL = 'deepseek-v4-flash-vision-exp';
+export const MAIN_MODEL = 'deepseek-v4.1-flash';
 export const UPSTREAM = 'tokensapi';
 export const MANAGED = 'modlens-tokensapi';
 

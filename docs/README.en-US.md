@@ -28,7 +28,7 @@
 
 This package is the TokensAPI product layer for DSH Desktop. It hides the stock
 DSH model-provider editor and fixes `https://tokensapi.ai/v1` as the endpoint.
-Chat defaults to `deepseek-v4-flash-vision-exp` (it reads images itself, so no
+Chat defaults to `deepseek-v4.1-flash` (it reads images itself, so no
 vision bridge is involved) and vision defaults to `qwen3.8-flash-next` (used to
 read images for a main model that cannot); after authentication, both can be
 selected from the live TokensAPI `GET /v1/models` catalog under Settings → Models.
