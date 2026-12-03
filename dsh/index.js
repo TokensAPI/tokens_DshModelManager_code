@@ -293,17 +293,25 @@ let lastVisionFailure = null
 const managerRuntimes = new WeakMap()
 
 /**
- * How old the TokensAPI catalogue may get before it is read again.
+ * How old the TokensAPI catalogue may get before a read is allowed to fetch it again.
  *
- * TokensAPI adds and retires models while Desktop stays open. A catalogue older
- * than this is read again by the next status read that may fetch, by a plain
- * settings-page read in the background, and by a timer while the key is
- * verified, so a new model reaches the composer's dropdown without a restart.
- * `?refresh=1` ignores the age.
+ * TokensAPI adds and retires models while Desktop stays open. Nothing polls for
+ * that: every request is made on demand. A catalogue older than this is read
+ * again by the next status read that may fetch, and behind a plain
+ * settings-page read once the answer has gone; `?refresh=1` ignores the age.
+ * A model call that fails because TokensAPI no longer has the model also
+ * reads it again (see {@link MODEL_GONE_REFRESH_MIN_MS}).
  */
 const MANAGED_CATALOG_MAX_AGE_MS = 10 * 60 * 1000
-// The age in force; only the test hook changes it.
-let managedCatalogMaxAgeMs = MANAGED_CATALOG_MAX_AGE_MS
+
+/**
+ * The least time between two catalogue reads triggered by failed model calls.
+ *
+ * Every message to a retired model fails the same way until the catalogue is
+ * read and the selection moves; one read per minute is enough to notice, and
+ * it bounds the requests a burst of failures can cause.
+ */
+const MODEL_GONE_REFRESH_MIN_MS = 60 * 1000
 // The latest catalogue read with the writes it made, settled either way; the
 // way `lastPasteSweep` exposes the sweeper's tail.
 let lastCatalogRefresh = Promise.resolve()
@@ -399,12 +407,12 @@ function managerRuntime(ctx) {
       // Plugin entry config, not a saved setting: lifts the gpt-* exclusion.
       allowGptModels: false,
       models: [],
-      // When `models` last came from TokensAPI (0: never), the refresh in
-      // flight, and the background refresh timer (see refreshManagedCatalog).
+      // When `models` last came from TokensAPI (0: never) and the refresh in
+      // flight (see refreshManagedCatalog).
       modelsFetchedAt: 0,
       catalogRefresh: null,
-      catalogTimer: null,
-      catalogTimerEnabled: false,
+      // When a failed model call last triggered a catalogue read (0: never).
+      modelGoneRefreshAt: 0,
       settings: null,
       // DSH 0.2 only: route writes run in one background worker (see
       // queueMainRoutePersist); model calls wait for it in the llm/stream gate.
@@ -679,7 +687,24 @@ export function apply(ctx, config = {}) {
         yield { type: 'finish', reason: { kind: 'error', failure } }
         return
       }
-      yield* next()
+      if (!isManagedProvider(options?.provider)) {
+        yield* next()
+        return
+      }
+      // A TokensAPI call is passed through unchanged; one that failed because
+      // the model is gone also starts a catalogue read (see
+      // refreshAfterModelGone). The failure itself still reaches the caller.
+      try {
+        for await (const chunk of next()) {
+          if (chunk?.type === 'finish' && chunk.reason?.kind === 'error' && modelGoneFailure(chunk.reason.failure)) {
+            refreshAfterModelGone(ctx)
+          }
+          yield chunk
+        }
+      } catch (error) {
+        if (modelGoneFailure(error)) refreshAfterModelGone(ctx)
+        throw error
+      }
     })
   }
   let settleManagerSettings = () => {}
@@ -711,18 +736,6 @@ export function apply(ctx, config = {}) {
   }
   // The managed catalogue follows the key, whoever stores it.
   watchManagedCredential(ctx)
-  // ...and TokensAPI's own changes, on a timer that stops with the plugin.
-  if (typeof ctx.effect === 'function' && typeof ctx.credentials?.describe === 'function') {
-    ctx.effect(() => {
-      managed.catalogTimerEnabled = true
-      if (managed.modelsFetchedAt > 0) scheduleManagedCatalogRefresh(ctx)
-      return () => {
-        managed.catalogTimerEnabled = false
-        clearTimeout(managed.catalogTimer)
-        managed.catalogTimer = null
-      }
-    }, 'tokens-model-manager.catalog-refresh')
-  }
   // The provider ids this plugin registered itself. The takeover verdict has
   // to skip them: our wrapper models are synthetic twins of upstream ones,
   // carrying the upstream id and declaring image input, so a plain text-only
@@ -4310,21 +4323,13 @@ function refreshManagedCatalog(ctx, request) {
 
 async function loadManagedCatalog(ctx, request) {
   const runtime = managerRuntime(ctx)
-  let models
-  try {
-    models = await validateManagedCredential(
-      resolvedCredentialValue(await ctx.credentials.resolve(TOKENSAPI.credentialRef)),
-      request,
-      undefined,
-      catalogFilter(runtime),
-    )
-  } catch (error) {
-    // A rejected key stops the timer; anything else is tried again later.
-    if (error?.code !== 'invalid_key') scheduleManagedCatalogRefresh(ctx)
-    throw error
-  }
+  const models = await validateManagedCredential(
+    resolvedCredentialValue(await ctx.credentials.resolve(TOKENSAPI.credentialRef)),
+    request,
+    undefined,
+    catalogFilter(runtime),
+  )
   runtime.modelsFetchedAt = Date.now()
-  scheduleManagedCatalogRefresh(ctx)
   if (runtime.models.length > 0 && JSON.stringify(runtime.models) === JSON.stringify(models)) return
   runtime.models = models
   const previousVisionModeByModel = runtime.visionModeByModel
@@ -4345,28 +4350,58 @@ async function loadManagedCatalog(ctx, request) {
   }
 }
 
+/** Whether a model call names one of the TokensAPI routes this plugin manages. */
+function isManagedProvider(provider) {
+  return provider === TOKENSAPI.providerId || provider === TOKENSAPI.agentProviderId
+}
+
 /**
- * Read the catalogue again once it is {@link MANAGED_CATALOG_MAX_AGE_MS} old.
+ * Whether a failed model call says the model no longer exists.
  *
- * Re-armed by every read, so it fires only after a full interval without one.
- * Armed only while the plugin is applied (`catalogTimerEnabled`) and only by a
- * read, which needs a verified key; the tick's own status read fetches nothing
- * without one, so a signed-out profile stops here. Unref'd: it never keeps the
- * process alive.
+ * Two shapes reach the `llm/stream` waterfall. pi-ai refuses a model its route
+ * does not carry with `UNKNOWN_MODEL` before any request. A model the route
+ * still carries but TokensAPI retired comes back from TokensAPI as
+ * `503 {"code":"model_not_found","message":"分组 … 下模型 … 无可用渠道（distributor）"}`
+ * (measured, see T0087), which pi-ai finishes as an error whose message keeps
+ * that text and whose code is only `SERVER`; an OpenAI-style 404 for a
+ * missing model is recognised too. Anything else (auth, quota, rate limits,
+ * timeouts, other 5xx) is not a reason to read the catalogue.
+ *
+ * @param failure - a finish chunk's failure, or a thrown error.
+ * @returns true when the model is gone.
+ */
+function modelGoneFailure(failure) {
+  if (failure?.code === 'UNKNOWN_MODEL') return true
+  const text = String(failure?.message ?? '')
+  if (/model_not_found|无可用渠道|no available channel/iu.test(text)) return true
+  return /\b404\b/u.test(text) && /\bmodel\b/iu.test(text)
+}
+
+/**
+ * Read the catalogue after a model call failed because the model is gone.
+ *
+ * The read goes through the ordinary path, so a selection the fresh list no
+ * longer carries is replaced and announced as since 0.2.29, and the next
+ * message goes to the replacement. The failed call is not retried. At most one
+ * read per {@link MODEL_GONE_REFRESH_MIN_MS}; detached, never thrown.
  *
  * @param ctx - plugin context.
  */
-function scheduleManagedCatalogRefresh(ctx) {
+function refreshAfterModelGone(ctx) {
   const runtime = managerRuntime(ctx)
-  if (!runtime.catalogTimerEnabled) return
-  clearTimeout(runtime.catalogTimer)
-  runtime.catalogTimer = setTimeout(() => {
-    runtime.catalogTimer = null
-    modelManagerStatus(ctx, globalThis.fetch, { forceModels: true }).catch((error) => {
-      console.error(`[tokens-model-manager] scheduled model list refresh skipped: ${error}`)
-    })
-  }, managedCatalogMaxAgeMs)
-  runtime.catalogTimer.unref?.()
+  const now = Date.now()
+  if (runtime.modelGoneRefreshAt !== 0 && now - runtime.modelGoneRefreshAt < MODEL_GONE_REFRESH_MIN_MS) return
+  runtime.modelGoneRefreshAt = now
+  modelManagerStatus(ctx, globalThis.fetch, { forceModels: true }).then(
+    (status) => {
+      if (status.modelListError) {
+        console.error(`[tokens-model-manager] model list refresh after a failed call skipped: ${status.modelListError}`)
+      }
+    },
+    (error) => {
+      console.error(`[tokens-model-manager] model list refresh after a failed call skipped: ${error}`)
+    },
+  )
 }
 
 /**
@@ -4381,7 +4416,7 @@ function scheduleManagedCatalogRefresh(ctx) {
 function revalidateManagedCatalog(ctx) {
   const runtime = managerRuntime(ctx)
   if (runtime.modelsFetchedAt === 0 || runtime.catalogRefresh) return
-  if (Date.now() - runtime.modelsFetchedAt < managedCatalogMaxAgeMs) return
+  if (Date.now() - runtime.modelsFetchedAt < MANAGED_CATALOG_MAX_AGE_MS) return
   modelManagerStatus(ctx, globalThis.fetch).catch((error) => {
     console.error(`[tokens-model-manager] background model list refresh skipped: ${error}`)
   })
@@ -4429,7 +4464,7 @@ async function modelManagerStatus(ctx, request = globalThis.fetch, { refreshMode
   if (
     authenticated &&
     refreshModels &&
-    (!held || forceModels || Date.now() - runtime.modelsFetchedAt >= managedCatalogMaxAgeMs)
+    (!held || forceModels || Date.now() - runtime.modelsFetchedAt >= MANAGED_CATALOG_MAX_AGE_MS)
   ) {
     try {
       await refreshManagedCatalog(ctx, request)
@@ -4594,7 +4629,6 @@ async function setManagedCredential(ctx, value, request = globalThis.fetch) {
   await ctx.credentials.set(TOKENSAPI.credentialRef, apiKey)
   await ctx.credentials.set(TOKENSAPI.verificationRef, managedCredentialFingerprint(apiKey))
   runtime.rejectedFingerprint = undefined
-  scheduleManagedCatalogRefresh(ctx)
   return modelManagerStatus(ctx, request)
 }
 
@@ -5169,13 +5203,8 @@ export const __modelManager = {
   // Settled once the latest catalogue read and its writes are done.
   catalogRefreshSettled: () => lastCatalogRefresh,
   catalogMaxAgeMs: MANAGED_CATALOG_MAX_AGE_MS,
-  // Shortens the catalogue age for a case that cannot wait ten minutes;
-  // returns the previous value so the case can put it back.
-  setCatalogMaxAgeMs: (ms) => {
-    const previous = managedCatalogMaxAgeMs
-    managedCatalogMaxAgeMs = ms
-    return previous
-  },
+  modelGoneRefreshMinMs: MODEL_GONE_REFRESH_MIN_MS,
+  modelGoneFailure,
   // What apply() does with `allowGptModels`, for tests that never call apply().
   allowGptModels: (ctx, value) => {
     managerRuntime(ctx).allowGptModels = value === true

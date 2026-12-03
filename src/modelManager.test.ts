@@ -4516,11 +4516,11 @@ describe('catalogue refresh while Desktop stays open (T0116)', () => {
 
     /**
      * A started plugin on a verified key whose TokensAPI catalogue is
-     * `served.ids`. The catalogue stub is also the global fetch, because the
-     * timer's read has no caller to hand one to.
+     * `served.ids`. The catalogue stub is also the global fetch, because a
+     * read started by a failed model call has no caller to hand one to.
      */
-    function started(saved: Saved = {}, { timer = true, verified = true } = {}) {
-        const credential = credentialHarness('tk-refresh', verified);
+    function started(saved: Saved = {}) {
+        const credential = credentialHarness('tk-refresh', true);
         const served = { ids: [...BASE], fail: false };
         const reads: string[] = [];
         const request = vi.fn(async (url: string) => {
@@ -4546,10 +4546,13 @@ describe('catalogue refresh while Desktop stays open (T0116)', () => {
                 values.set(namespace, { ...(values.get(namespace) ?? {}), ...patch });
             },
         };
-        const disposers: Array<() => void> = [];
+        const listeners = new Map<string, CallableFunction>();
         const ctx: Record<string, unknown> = {
             ...credential.ctx,
             tools: { register: () => {} },
+            on: (event: string, listener: CallableFunction) => {
+                listeners.set(event, listener);
+            },
             inject: (services: string[], callback: (scope: Record<string, unknown>) => void) => {
                 if (services.includes('settings')) callback({ settings });
                 if (services.includes('agentDefaultModel')) {
@@ -4563,12 +4566,6 @@ describe('catalogue refresh while Desktop stays open (T0116)', () => {
                 }
             },
         };
-        if (timer) {
-            ctx.effect = (execute: () => unknown) => {
-                const dispose = execute();
-                if (typeof dispose === 'function') disposers.push(dispose as () => void);
-            };
-        }
         apply(ctx, { visionProvider: false, settingsCard: false, pasteToPath: false });
         const route = () =>
             (
@@ -4583,10 +4580,27 @@ describe('catalogue refresh while Desktop stays open (T0116)', () => {
                 modelNotice?: { changes: Array<Record<string, string>> };
                 modelListError?: string;
             }>;
-        const dispose = () => {
-            for (const stop of disposers.splice(0)) stop();
+        /**
+         * One model call through the plugin's `llm/stream` hook, answered by
+         * `upstream`; returns the chunks the caller received, or the error it threw.
+         */
+        const call = async (
+            upstream: () => AsyncGenerator<Record<string, unknown>>,
+            options: Saved = { provider: TOKENSAPI.providerId, model: 'deepseek-v4-flash' },
+        ) => {
+            const hook = listeners.get('llm/stream') as (
+                options: Saved,
+                next: () => AsyncGenerator<Record<string, unknown>>,
+            ) => AsyncGenerator<Record<string, unknown>>;
+            const chunks: Array<Record<string, unknown>> = [];
+            try {
+                for await (const chunk of hook(options, upstream)) chunks.push(chunk);
+            } catch (error) {
+                return { chunks, error };
+            }
+            return { chunks, error: undefined };
         };
-        return { ctx, served, reads, writes, selections, route, status, dispose, request };
+        return { ctx, served, reads, writes, selections, route, status, call, request };
     }
 
     /** Let a background read and the writes it makes land. */
@@ -4599,7 +4613,7 @@ describe('catalogue refresh while Desktop stays open (T0116)', () => {
 
     it('reads the catalogue once, and not again while it is fresh', async () => {
         vi.useFakeTimers();
-        const run = started({}, { timer: false });
+        const run = started();
         await run.status();
         expect(run.reads).toHaveLength(1);
         vi.advanceTimersByTime(MAX_AGE - 1000);
@@ -4610,7 +4624,7 @@ describe('catalogue refresh while Desktop stays open (T0116)', () => {
 
     it('reads it again once it is older than the interval, and a new model reaches the route', async () => {
         vi.useFakeTimers();
-        const run = started({}, { timer: false });
+        const run = started();
         await run.status();
         expect(run.route()).not.toContain('kimi-k3');
         run.served.ids.push('kimi-k3');
@@ -4627,7 +4641,7 @@ describe('catalogue refresh while Desktop stays open (T0116)', () => {
 
     it('reads it whatever its age on ?refresh=1, and behind a plain read once it is stale', async () => {
         vi.useFakeTimers();
-        const run = started({}, { timer: false });
+        const run = started();
         let handler: CallableFunction = () => {};
         __modelManager.registerModelManagerRoute(
             {
@@ -4674,74 +4688,9 @@ describe('catalogue refresh while Desktop stays open (T0116)', () => {
         expect(run.route()).toContain('kimi-k3');
     });
 
-    it('refreshes on a timer while the key is verified, and stops when the plugin is disposed', async () => {
-        vi.useFakeTimers();
-        const run = started();
-        await run.status();
-        expect(run.reads).toHaveLength(1);
-        run.served.ids.push('kimi-k3');
-        await vi.advanceTimersByTimeAsync(MAX_AGE - 1000);
-        expect(run.reads).toHaveLength(1);
-        await vi.advanceTimersByTimeAsync(1000);
-        await settle();
-        expect(run.reads).toHaveLength(2);
-        expect(run.route()).toContain('kimi-k3');
-        // Every read re-arms it, so it keeps going.
-        await vi.advanceTimersByTimeAsync(MAX_AGE);
-        await settle();
-        expect(run.reads).toHaveLength(3);
-        run.dispose();
-        await vi.advanceTimersByTimeAsync(MAX_AGE * 3);
-        await settle();
-        expect(run.reads).toHaveLength(3);
-    });
-
-    it('arms no timer and reads nothing without a verified key', async () => {
-        vi.useFakeTimers();
-        const run = started({}, { verified: false });
-        await run.status();
-        await vi.advanceTimersByTimeAsync(MAX_AGE * 3);
-        expect(run.reads).toHaveLength(0);
-        expect(vi.getTimerCount()).toBe(0);
-    });
-
-    it('stops the timer once TokensAPI rejects the key', async () => {
-        vi.useFakeTimers();
-        const run = started();
-        await run.status();
-        run.request.mockImplementation(async (url: string) => {
-            run.reads.push(String(url));
-            return { status: 401, json: async () => ({}) };
-        });
-        await vi.advanceTimersByTimeAsync(MAX_AGE);
-        await settle();
-        expect(run.reads).toHaveLength(2);
-        await vi.advanceTimersByTimeAsync(MAX_AGE * 3);
-        expect(run.reads).toHaveLength(2);
-    });
-
-    it('uses an unref’d timer, so it never keeps the process alive', async () => {
-        const timers: Array<{ delay: number | undefined; handle: NodeJS.Timeout }> = [];
-        const realSetTimeout = globalThis.setTimeout;
-        vi.spyOn(globalThis, 'setTimeout').mockImplementation(((
-            callback: () => void,
-            delay?: number,
-        ) => {
-            const handle = realSetTimeout(callback, delay);
-            timers.push({ delay, handle });
-            return handle;
-        }) as typeof setTimeout);
-        const run = started();
-        await run.status();
-        const armed = timers.filter((timer) => timer.delay === MAX_AGE);
-        expect(armed).toHaveLength(1);
-        expect(armed[0].handle.hasRef()).toBe(false);
-        run.dispose();
-    });
-
     it('keeps the list it holds when a refresh fails, and reports only a requested one', async () => {
         vi.useFakeTimers();
-        const run = started({}, { timer: false });
+        const run = started();
         await run.status();
         const before = run.route();
         run.served.fail = true;
@@ -4764,7 +4713,7 @@ describe('catalogue refresh while Desktop stays open (T0116)', () => {
 
     it('writes nothing and saves no selection when the list has not changed', async () => {
         vi.useFakeTimers();
-        const run = started({}, { timer: false });
+        const run = started();
         await run.status();
         const writes = run.writes.length;
         const selections = run.selections.length;
@@ -4778,7 +4727,7 @@ describe('catalogue refresh while Desktop stays open (T0116)', () => {
 
     it('drops a retired model from the list and keeps the selected model that is still listed', async () => {
         vi.useFakeTimers();
-        const run = started({ mainModel: 'deepseek-v4-flash' }, { timer: false });
+        const run = started({ mainModel: 'deepseek-v4-flash' });
         run.served.ids.push('qwen3-vl-plus');
         await run.status();
         expect(run.route()).toContain('qwen3-vl-plus');
@@ -4795,7 +4744,7 @@ describe('catalogue refresh while Desktop stays open (T0116)', () => {
 
     it('replaces a selected model the refreshed list no longer carries, as since 0.2.29, and says so', async () => {
         vi.useFakeTimers();
-        const run = started({ mainModel: 'deepseek-v4-flash' }, { timer: false });
+        const run = started({ mainModel: 'deepseek-v4-flash' });
         await run.status();
         run.served.ids = run.served.ids.filter((id) => id !== 'deepseek-v4-flash');
         vi.advanceTimersByTime(MAX_AGE);
@@ -4811,5 +4760,123 @@ describe('catalogue refresh while Desktop stays open (T0116)', () => {
         ]);
         expect(run.route()).not.toContain('deepseek-v4-flash');
         expect(run.selections.at(-1)).toMatchObject({ model: 'deepseek-v4.1-flash' });
+    });
+
+    /** A TokensAPI answer that fails the call with this failure. */
+    const failing = (failure: Record<string, unknown>) =>
+        async function* () {
+            yield { type: 'text-delta', text: '' };
+            yield { type: 'finish', reason: { kind: 'error', failure } };
+        };
+    // What TokensAPI answers for a retired model (measured, T0087), as pi-ai
+    // finishes it: the message keeps the body, the code is only SERVER.
+    const MODEL_GONE = {
+        code: 'SERVER',
+        message:
+            '503 {"code":"model_not_found","message":"分组 vip 下模型 deepseek-v4-flash 无可用渠道（distributor）"}',
+    };
+
+    /** Wait for the read a failed call started, and the writes it made. */
+    async function readsReach(run: { reads: string[] }, count: number) {
+        await vi.waitFor(() => expect(run.reads).toHaveLength(count));
+        await __modelManager.catalogRefreshSettled();
+    }
+
+    it('reads the catalogue after a call to a retired model fails, and moves the selection', async () => {
+        const run = started({ mainModel: 'deepseek-v4-flash' });
+        await run.status();
+        expect(run.reads).toHaveLength(1);
+        run.served.ids = run.served.ids.filter((id) => id !== 'deepseek-v4-flash');
+        const upstream = vi.fn(failing(MODEL_GONE));
+        const result = await run.call(upstream);
+        // The failed call reaches the caller as it was, and is not retried.
+        expect(result.error).toBeUndefined();
+        expect(result.chunks.at(-1)).toEqual({
+            type: 'finish',
+            reason: { kind: 'error', failure: MODEL_GONE },
+        });
+        expect(upstream).toHaveBeenCalledTimes(1);
+        await readsReach(run, 2);
+        const status = await run.status({ refreshModels: false });
+        expect(status.mainModel).toBe('deepseek-v4.1-flash');
+        expect(status.modelNotice?.changes).toEqual([
+            expect.objectContaining({
+                kind: 'main',
+                from: 'deepseek-v4-flash',
+                to: 'deepseek-v4.1-flash',
+                reason: 'offline',
+            }),
+        ]);
+        expect(run.route()).not.toContain('deepseek-v4-flash');
+        expect(run.selections.at(-1)).toMatchObject({ model: 'deepseek-v4.1-flash' });
+    });
+
+    it('reads it as well when pi-ai refuses a model its route does not carry', async () => {
+        const run = started();
+        await run.status();
+        const result = await run.call(async function* () {
+            yield* [];
+            throw Object.assign(
+                new Error('pi-ai provider "tokensapi" has no configured model "x"'),
+                {
+                    code: 'UNKNOWN_MODEL',
+                },
+            );
+        });
+        expect((result.error as { code?: string })?.code).toBe('UNKNOWN_MODEL');
+        await readsReach(run, 2);
+    });
+
+    it('reads it at most once a minute however many calls fail', async () => {
+        vi.useFakeTimers({ toFake: ['Date'] });
+        const run = started();
+        await run.status();
+        for (let attempt = 0; attempt < 5; attempt++) await run.call(failing(MODEL_GONE));
+        await readsReach(run, 2);
+        vi.setSystemTime(Date.now() + (__modelManager.modelGoneRefreshMinMs as number) - 1000);
+        await run.call(failing(MODEL_GONE));
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(run.reads).toHaveLength(2);
+        vi.setSystemTime(Date.now() + 1000);
+        await run.call(failing(MODEL_GONE));
+        await readsReach(run, 3);
+    });
+
+    it('reads nothing for any other failure, nor for a route it does not manage', async () => {
+        const run = started();
+        await run.status();
+        for (const failure of [
+            { code: 'AUTH', message: '401 Invalid token' },
+            { code: 'QUOTA_EXCEEDED', message: '402 insufficient quota' },
+            { code: 'RATE_LIMIT', message: '429 Too Many Requests' },
+            { code: 'SERVER', message: '502 Bad Gateway' },
+            { code: 'TIMEOUT', message: 'request timed out' },
+            { code: 'INVALID_REQUEST', message: '400 invalid request: messages too long' },
+            { code: 'CONTEXT_WINDOW_EXCEEDED', message: 'context window exceeded' },
+        ]) {
+            await run.call(failing(failure));
+        }
+        await run.call(failing(MODEL_GONE), {
+            provider: 'tokens-fallback',
+            model: 'deepseek-chat',
+        });
+        await run.call(async function* () {
+            yield { type: 'finish', reason: { kind: 'stop' } };
+        });
+        await new Promise((resolve) => setTimeout(resolve, 20));
+        expect(run.reads).toHaveLength(1);
+    });
+
+    it('recognises the retired-model answers it should, and only those', () => {
+        const gone = __modelManager.modelGoneFailure as (failure: unknown) => boolean;
+        expect(gone(MODEL_GONE)).toBe(true);
+        expect(gone({ code: 'UNKNOWN_MODEL', message: '' })).toBe(true);
+        expect(gone({ message: '503 No available channel for model x under group default' })).toBe(
+            true,
+        );
+        expect(gone({ message: '404 The model `x` does not exist' })).toBe(true);
+        expect(gone({ message: '404 page not found' })).toBe(false);
+        expect(gone({ message: '503 Service Unavailable' })).toBe(false);
+        expect(gone(undefined)).toBe(false);
     });
 });

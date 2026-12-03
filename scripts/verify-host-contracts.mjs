@@ -1029,21 +1029,44 @@ test(
 );
 
 /**
- * A local stand-in for TokensAPI's `/models`, served over real HTTP on
- * loopback. The list it serves can be changed while the Host runs.
+ * A local stand-in for TokensAPI, served over real HTTP on loopback: `/models`
+ * lists `served.ids`, and a chat completion for a model that is not listed is
+ * answered the way TokensAPI answers a retired model (measured, T0087):
+ * `503 {"code":"model_not_found",...}`. The list can be changed while the Host runs.
  * @param t - the case, so the server is always closed.
  * @param ids - the model ids served first.
- * @returns `{ origin, served, hits }`; `served.ids` is the live list.
+ * @returns `{ origin, served, hits, chats }`; `served.ids` is the live list,
+ *   `chats` the model of every chat completion asked for.
  */
 async function fakeTokensApi(t, ids) {
     const served = { ids: [...ids] };
     const hits = [];
-    const server = createServer((req, res) => {
+    const chats = [];
+    const server = createServer(async (req, res) => {
         hits.push(req.url);
-        if (
-            req.url !== '/v1/models' ||
-            req.headers.authorization !== 'Bearer synthetic-contract-key'
-        ) {
+        if (req.headers.authorization !== 'Bearer synthetic-contract-key') {
+            res.writeHead(401).end();
+            return;
+        }
+        if (req.method === 'POST' && req.url === '/v1/chat/completions') {
+            const chunks = [];
+            for await (const chunk of req) chunks.push(chunk);
+            const model = JSON.parse(Buffer.concat(chunks).toString('utf8')).model;
+            chats.push(model);
+            if (!served.ids.includes(model)) {
+                res.writeHead(503, { 'content-type': 'application/json' });
+                res.end(
+                    JSON.stringify({
+                        code: 'model_not_found',
+                        message: `分组 vip 下模型 ${model} 无可用渠道（distributor）`,
+                    }),
+                );
+                return;
+            }
+            res.writeHead(500).end();
+            return;
+        }
+        if (req.url !== '/v1/models') {
             res.writeHead(404).end();
             return;
         }
@@ -1063,37 +1086,31 @@ async function fakeTokensApi(t, ids) {
     });
     await new Promise((listening) => server.listen(0, '127.0.0.1', listening));
     t.after(() => new Promise((closed) => server.close(closed)));
-    return { origin: `http://127.0.0.1:${server.address().port}`, served, hits };
+    return { origin: `http://127.0.0.1:${server.address().port}`, served, hits, chats };
 }
 
 test(
-    'HOST-041 a model TokensAPI adds or retires reaches the kernel route on its own, once the list is stale',
+    'HOST-041 a message to a model TokensAPI retired fails once, then the catalogue refresh moves the selection without a restart',
     options,
     async (t) => {
-        // T0116. The plugin used to read the TokensAPI catalogue only while it
-        // held none, so a model added on TokensAPI never reached the composer's
-        // dropdown until Desktop restarted. Now the list is read again once it
-        // is older than the refresh interval, by a timer, and the change goes
-        // through the route write the Host's model directory refreshes on. The
-        // interval is ten minutes; this case shortens it through the test hook
-        // and changes nothing else. TokensAPI is a local HTTP stand-in: every
-        // read of the real endpoint is redirected to it, anything else fails.
+        // T0116. Nothing polls TokensAPI. When a model the user is on is
+        // retired, the next message to it fails with TokensAPI's model_not_found
+        // answer; the plugin sees that failure on the Host's llm/stream
+        // waterfall, reads the catalogue once, and the 0.2.29 reconciliation
+        // moves the selection to the default with a notice. The failed message
+        // is not retried. TokensAPI is a local HTTP stand-in: the catalogue read
+        // of the official endpoint is redirected to it, the chat route points
+        // at it through the settings page's own endpoint field, and every other
+        // request fails.
         const host = await liveHost(t);
         const manager = host.plugin.__modelManager;
-        const previousAge = manager.setCatalogMaxAgeMs(400);
-        t.after(() => manager.setCatalogMaxAgeMs(previousAge));
-        const RETIRED = 'qwen3-vl-plus';
-        const ADDED = 'kimi-k3';
-        const api = await fakeTokensApi(t, [
-            MAIN_MODEL,
-            'deepseek-v4-flash',
-            'qwen3.8-flash-next',
-            RETIRED,
-        ]);
+        const RETIRED = 'deepseek-v4-flash';
+        const api = await fakeTokensApi(t, [MAIN_MODEL, RETIRED, 'qwen3.8-flash-next']);
         const official = `${host.plugin.TOKENSAPI.baseURL}/`;
         const elsewhere = [];
         globalThis.fetch = async (url, init) => {
-            const target = String(url);
+            const target = String(url instanceof Request ? url.url : url);
+            if (target.startsWith(api.origin)) return host.hostFetch(url, init);
             if (!target.startsWith(official)) {
                 elsewhere.push(target);
                 throw new Error(`no request may leave this case: ${target}`);
@@ -1106,72 +1123,103 @@ test(
             'TOKENSAPI_API_KEY_VERIFIED_SHA256',
             manager.managedCredentialFingerprint(key),
         );
-        const routeIds = () =>
-            host.ctx.settings
-                .describe()
-                .find((row) => row?.ns === 'llm-pi-ai')
-                ?.value?.providers?.[UPSTREAM]?.models?.map((model) => model.id) ?? [];
-        const offered = async () =>
-            (await hostRequest(host, '/tokens/model-manager')).body?.models?.map(
-                (model) => model.id,
-            ) ?? [];
+        const status = async () => (await hostRequest(host, '/tokens/model-manager')).body;
         await until('the first catalogue read to reach the plugin', async () =>
-            (await offered()).includes(RETIRED),
+            (await status())?.models?.some((model) => model.id === RETIRED),
         );
+        // The user picks the model TokensAPI is about to retire, on the
+        // stand-in endpoint, through the settings page's own save.
+        const saved = await hostRequest(host, '/tokens/model-manager', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+                baseURL: `${api.origin}/v1`,
+                mainModel: RETIRED,
+                visionModel: 'qwen3.8-flash-next',
+            }),
+        });
+        assert.equal(saved.status, 200, saved.text);
+        assert.equal(saved.body.mainModel, RETIRED);
+        const route = () =>
+            host.line === '0.1'
+                ? undefined
+                : host.ctx.settings.describe().find((row) => row?.ns === 'llm-pi-ai')?.value
+                      ?.providers?.[UPSTREAM];
+        const selection = async () =>
+            typeof host.ctx.agentDefaultModel?.currentSelection === 'function'
+                ? host.ctx.agentDefaultModel.currentSelection()
+                : host.ctx.settings.describe().find((row) => row?.ns === 'agent-default-model')
+                      ?.value;
         if (host.line !== '0.1') {
-            await until('the first catalogue to reach the route', () =>
-                routeIds().includes(RETIRED),
-            );
-            assert.ok(!routeIds().includes(ADDED));
-        }
-        const firstReads = api.hits.length;
-
-        // TokensAPI adds one model and retires another. Nobody asks for a
-        // refresh: no settings page, no `?refresh=1`, no credential event.
-        api.served.ids = [MAIN_MODEL, 'deepseek-v4-flash', 'qwen3.8-flash-next', ADDED];
-        if (host.line !== '0.1') {
-            await until(
-                'the refreshed catalogue to reach the route',
-                () => routeIds().includes(ADDED) && !routeIds().includes(RETIRED),
-                500,
-            );
-            assert.equal(routeIds()[0], MAIN_MODEL);
-            // The Host's own model directory reads the route; pi-ai resolves
-            // the new model and no longer knows the retired one.
-            const signal = new AbortController().signal;
-            await until('pi-ai to serve the added model', async () => {
-                try {
-                    await host.ctx.llm.resolveModelInfo(UPSTREAM, ADDED, signal);
-                    return true;
-                } catch {
-                    return false;
-                }
+            await until('the route to point at the stand-in, the retiring model first', () => {
+                const current = route();
+                return (
+                    current?.baseURL === `${api.origin}/v1` && current.models?.[0]?.id === RETIRED
+                );
             });
+        }
+        await manager.catalogRefreshSettled();
+        const readsBefore = api.hits.filter((url) => url === '/v1/models').length;
+
+        // TokensAPI retires it. Nobody asks for a refresh.
+        api.served.ids = [MAIN_MODEL, 'qwen3.8-flash-next'];
+        const { createUserMessage } = await hostLoad('@deepseek-ai/dsh-llm');
+        const chunks = [];
+        for await (const chunk of host.ctx.llm.stream({
+            provider: UPSTREAM,
+            model: RETIRED,
+            messages: [
+                createUserMessage({
+                    content: [{ type: 'text', text: 'hello' }],
+                    source: { kind: 'user' },
+                }),
+            ],
+        })) {
+            chunks.push(chunk);
+        }
+        const finish = chunks.at(-1);
+        assert.equal(finish?.type, 'finish');
+        assert.equal(finish.reason?.kind, 'error', 'the message to the retired model fails');
+        assert.match(String(finish.reason.failure?.message), /model_not_found|无可用渠道/u);
+        const chatsForFailedMessage = api.chats.length;
+        assert.ok(chatsForFailedMessage >= 1 && api.chats.every((model) => model === RETIRED));
+
+        await until(
+            'the catalogue refresh to move the selection',
+            async () => {
+                const body = await status();
+                return body?.mainModel === MAIN_MODEL && body?.modelNotice !== undefined;
+            },
+            500,
+        );
+        const body = await status();
+        assert.deepEqual(body.modelNotice.changes, [
+            { kind: 'main', from: RETIRED, to: MAIN_MODEL, reason: 'offline' },
+        ]);
+        assert.ok(!body.models.some((model) => model.id === RETIRED));
+        assert.equal(api.hits.filter((url) => url === '/v1/models').length, readsBefore + 1);
+        if (host.line !== '0.1') {
+            await until('the route to drop the retired model', () => {
+                const ids = route()?.models?.map((model) => model.id) ?? [];
+                return ids[0] === MAIN_MODEL && !ids.includes(RETIRED);
+            });
+            await until(
+                'the Host default to follow',
+                async () => (await selection())?.model === MAIN_MODEL,
+            );
+            const signal = new AbortController().signal;
             await assert.rejects(
                 () => host.ctx.llm.resolveModelInfo(UPSTREAM, RETIRED, signal),
                 (error) => error?.code === 'UNKNOWN_MODEL',
             );
         }
-        await until('the settings list to follow', async () => {
-            const ids = await offered();
-            return ids.includes(ADDED) && !ids.includes(RETIRED);
-        });
-        assert.ok(api.hits.length > firstReads, 'the stand-in served the refresh');
-        // The selection was listed throughout: it stays, with no notice.
-        const status = (await hostRequest(host, '/tokens/model-manager')).body;
-        assert.equal(status.mainModel, MAIN_MODEL);
-        assert.equal(status.modelNotice, undefined);
-        const selection =
-            typeof host.ctx.agentDefaultModel?.currentSelection === 'function'
-                ? await host.ctx.agentDefaultModel.currentSelection()
-                : host.ctx.settings.describe().find((row) => row?.ns === 'agent-default-model')
-                      ?.value;
-        assert.equal(selection?.model, MAIN_MODEL);
+        // The plugin did not send the failed message again.
+        assert.equal(api.chats.length, chatsForFailedMessage);
         assert.deepEqual(elsewhere, []);
-        // The route reaches the settings service before the refresh has saved
-        // the Host default; let it finish before the Host is disposed under it.
         await manager.catalogRefreshSettled();
-        t.diagnostic(`reads served=${api.hits.length}; route ${routeIds().join(', ')}`);
+        t.diagnostic(
+            `chat attempts for the failed message=${chatsForFailedMessage}; catalogue reads=${api.hits.filter((url) => url === '/v1/models').length}`,
+        );
     },
 );
 

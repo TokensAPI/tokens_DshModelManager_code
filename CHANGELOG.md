@@ -2,11 +2,11 @@
 
 ## 0.2.32 - 2026-11-27
 
-- TokensAPI 新增或下线的模型不用重启就会出现在（或消失于）模型下拉里：列表超过 10 分钟自动重新拉取，没有变化时不写任何设置。
-- Models TokensAPI adds or retires now reach the model menu without a restart: the catalogue is fetched again once it is 10 minutes old (background timer, stale settings-page reads, and `?refresh=1` regardless of age), and an unchanged list writes nothing.
+- TokensAPI 新增或下线的模型不用重启就能进入（或移出）模型下拉：不做定时轮询，设置页刷新、设置页读取到过期列表、或向已下线模型发消息失败时按需重新拉取列表，没有变化时不写任何设置。
+- Models TokensAPI adds or retires now reach the model menu without a restart, with no polling: the catalogue is fetched on demand (the settings page's `?refresh=1`, a settings-page read that finds it older than 10 minutes, and a message that fails with `model_not_found`, at most once a minute), and an unchanged list writes nothing.
 - 默认主模型改为 `deepseek-v4.1-flash`，它原生看图，图片不再经视觉桥接；已选模型的用户保持不变。
 - Make `deepseek-v4.1-flash` the default main model (fresh profiles and replacements for an offline model) and read its images natively via a new `deepseek-v4.1*` capability pattern; `deepseek-v4-flash-vision-exp` stays listed and native, saved choices are kept.
-- Tests: `REF-001`…`REF-011` (first read, no re-read while fresh, re-read when stale, forced refresh, timer interval, no timer after dispose or without a verified key, failure keeps the list, unchanged list writes nothing, a retired model leaves the list while a listed selection stays, a retired selection is replaced as since 0.2.29) and the real-Host case `HOST-041`, which serves a changed list from a local stand-in for TokensAPI and waits for the `llm-pi-ai` route and pi-ai to follow on their own.
+- Tests: `REF-001`…`REF-012` (first read, no re-read while fresh, re-read when stale, forced refresh, refresh after a `model_not_found` or `UNKNOWN_MODEL` failure, at most once a minute, none for other failures or unmanaged routes, failure keeps the list, unchanged list writes nothing, a retired model leaves the list while a listed selection stays, a retired selection is replaced as since 0.2.29) and the real-Host case `HOST-041`: against a local stand-in for TokensAPI, a message to the retired model fails once through the real pi-ai route, the catalogue is read once, and the selection, the Host default and the `llm-pi-ai` route move to the default without a restart.
 
 ## 0.2.31 - 2026-11-18
 

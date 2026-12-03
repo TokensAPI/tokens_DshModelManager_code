@@ -41,13 +41,15 @@ top of Settings → Models and as a banner at the top of the window. A catalogue
 fetch that fails (network, 5xx, rejected key) never changes a selection.
 
 Models TokensAPI adds or retires while Desktop stays open reach the composer's
-model menu without a restart: a catalogue older than 10 minutes is fetched again
-(on a background timer while the key is verified, behind a settings-page read
-that finds it stale, and regardless of age on the settings page's
-`?refresh=1`). The Host route is rewritten only when the list changed; an
-unchanged list writes no setting, and a failed fetch keeps the list held. A
-current model that is still listed is never switched; one that was retired is
-handled as above.
+model menu without a restart. Nothing polls; the catalogue is fetched on
+demand: when none is held (start-up, sign-in, a new key), on the settings
+page's `?refresh=1`, behind a plain settings-page read once the list is older
+than 10 minutes, and after a message to a model TokensAPI retired fails with
+`model_not_found` (at most once a minute). That message still fails and is not
+sent again; the next one goes to the replacement. The Host route is rewritten
+only when the list changed; an unchanged list writes no setting, and a failed
+fetch keeps the list held. A current model that is still listed is never
+switched; one that was retired is handled as above.
 
 Catalogue entries that are not conversation models are never loaded; the
 settings dropdowns, the composer, the models handed to the kernel and the vision
