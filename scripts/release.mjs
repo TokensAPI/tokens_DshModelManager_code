@@ -91,21 +91,32 @@ try {
 
 // The check that would have caught a real mistake: a version published with
 // nothing written about it.
-const changelog = readFileSync(join(root, 'CHANGELOG.md'), 'utf-8');
-// Escape the dots in the version (2.8.0 -> 2\.8\.0) so they match literally,
-// and end the section at the next "## " heading or the end of the file. The old
-// pattern escaped a backslash-then-any-char that never occurs in a version, so
-// the dots stayed wildcards, and it terminated on \Z, which JS regex does not
-// support (it matched a literal "Z"), so the final CHANGELOG entry never matched.
-const section = changelog.match(
-    new RegExp(`^## ${next.replace(/\./g, '\\.')}[^\\n]*\\n([\\s\\S]*?)(?=^## |(?![\\s\\S]))`, 'm'),
-);
-if (!section) {
-    fail(`CHANGELOG.md has no "## ${next}" section. Write what changed before releasing it.`);
-}
-const notes = section[1].trim();
-if (notes.length < 20) {
-    fail(`the CHANGELOG entry for ${next} is empty. Say what changed.`);
+// Release notes ship in Chinese (CHANGELOG.md) and English (CHANGELOG.en.md);
+// both must describe the version.
+for (const file of ['CHANGELOG.md', 'CHANGELOG.en.md']) {
+    let changelog;
+    try {
+        changelog = readFileSync(join(root, file), 'utf-8');
+    } catch {
+        fail(`${file} is missing. Release notes ship in Chinese and English.`);
+    }
+    // Escape the dots in the version (2.8.0 -> 2\.8\.0) so they match literally,
+    // and end the section at the next "## " heading or the end of the file. The old
+    // pattern escaped a backslash-then-any-char that never occurs in a version, so
+    // the dots stayed wildcards, and it terminated on \Z, which JS regex does not
+    // support (it matched a literal "Z"), so the final CHANGELOG entry never matched.
+    const section = changelog.match(
+        new RegExp(
+            `^## ${next.replace(/\./g, '\\.')}[^\\n]*\\n([\\s\\S]*?)(?=^## |(?![\\s\\S]))`,
+            'm',
+        ),
+    );
+    if (!section) {
+        fail(`${file} has no "## ${next}" section. Write what changed before releasing it.`);
+    }
+    if (section[1].trim().length < 20) {
+        fail(`the ${file} entry for ${next} is empty. Say what changed.`);
+    }
 }
 
 console.log(`Releasing ${pkg.name} ${pkg.version} -> ${next}\n`);

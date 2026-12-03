@@ -43,6 +43,7 @@
         "skills/modlens/scripts",
         "skills/modlens/references",
         "CHANGELOG.md",
+        "CHANGELOG.en.md",
         "SECURITY.md",
         "dsh",
         "cordis.patch.yml",

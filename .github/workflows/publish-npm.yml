@@ -108,9 +108,13 @@ jobs:
           if (url.hostname !== 'github.com' || slug !== process.env.EXPECTED_REPOSITORY) {
             fail(`package.json repository ${pkg.repository?.url} is not ${process.env.EXPECTED_REPOSITORY}.`);
           }
-          const changelog = fs.readFileSync('CHANGELOG.md', 'utf8');
-          if (!changelog.split('\n').some((line) => line === `## ${pkg.version}` || line.startsWith(`## ${pkg.version} `))) {
-            fail(`CHANGELOG.md has no "## ${pkg.version}" section.`);
+          // Release notes ship in Chinese and English, one file each.
+          for (const file of ['CHANGELOG.md', 'CHANGELOG.en.md']) {
+            if (!fs.existsSync(file)) fail(`${file} is missing.`);
+            const changelog = fs.readFileSync(file, 'utf8');
+            if (!changelog.split('\n').some((line) => line === `## ${pkg.version}` || line.startsWith(`## ${pkg.version} `))) {
+              fail(`${file} has no "## ${pkg.version}" section.`);
+            }
           }
           console.log(`Release identity verified: ${pkg.name}@${pkg.version} from ${tag}.`);
           EOF

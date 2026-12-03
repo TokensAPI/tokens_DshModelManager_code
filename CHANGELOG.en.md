@@ -1,0 +1,26 @@
+# Changelog
+
+English release notes. The same entries in Chinese are in `CHANGELOG.md`.
+
+## 0.2.32 - 2026-12-03
+
+- Models TokensAPI adds or retires reach the model menu without a restart. Nothing polls: the model list is fetched again on demand — the settings page's refresh, a settings-page read that finds the list older than 10 minutes, or a message that fails because its model was retired. An unchanged list writes no setting.
+- After a message to a retired model fails, the plugin switches to the default model and says "Model A is no longer available; switched to B." That message still fails; the next one uses the new model.
+- The default main model is now `deepseek-v4.1-flash`. It reads images itself, so images no longer go through the vision bridge. Users who already chose a model keep it.
+
+## 0.2.31 - 2026-11-18
+
+- A failed image read is retried twice automatically, and failures are no longer cached.
+
+## 0.2.30 - 2026-11-10
+
+- OCR models (such as `deepseek-ocr`) are kept out of every model list.
+
+## 0.2.29 - 2026-11-03
+
+- A model TokensAPI no longer offers is replaced by the default, with a notice, instead of failing every message.
+- `deepseek-v4-flash-vision-exp` becomes the default main model.
+- Non-conversation models (GPT, Codex, embedding, speech, image/video generation, moderation, decision models) are kept out of every list; `allowGptModels` brings `gpt-*` back.
+- Every model list is sorted by maker, newest first, with the current model on top.
+
+Earlier versions are described in `CHANGELOG.md`.
