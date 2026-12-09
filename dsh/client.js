@@ -154,9 +154,9 @@ window.__ModuleLoader__.load({
     // cached per label and refreshed in the background; until a label has a
     // cached `true`, pastes stay native — the safe direction for both a
     // vision model (keeps its thumbnail) and a text-only one (keeps only its
-    // old error message, once). A 404 means the route is off (pasteToPath:
-    // false, or no host half), so the client stands down entirely instead of
-    // swallowing pastes into a dead endpoint.
+    // old error message, once). `enabled: false` (pasteToPath: false) or a
+    // 404 (no host half) means the route is off, so the client stands down
+    // entirely instead of swallowing pastes into a dead endpoint.
     var routeAvailable = true
     var verdicts = {}
     // A verdict older than this is UNKNOWN again, even while a refresh is in
@@ -188,6 +188,11 @@ window.__ModuleLoader__.load({
         })
         .then((body) => {
           entry.pending = false
+          // The host answers "off" explicitly where paste-to-path is disabled.
+          if (body && body.enabled === false) {
+            routeAvailable = false
+            return
+          }
           if (body) {
             entry.takeover = body.takeover === true
             entry.at = Date.now()

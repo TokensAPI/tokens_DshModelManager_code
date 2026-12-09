@@ -17,6 +17,8 @@
         api: openai-completions
         baseURL: https://tokensapi.ai/v1
         defaultContextWindow: 262144
+        # DSH 0.2.2+ sizes unlisted models at 128K output; TokensAPI caps at 32K.
+        defaultMaxTokens: 32768
         models:
           - id: deepseek-v4.1-flash
             name: DeepSeek V4.1 Flash

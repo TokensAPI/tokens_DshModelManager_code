@@ -2175,14 +2175,27 @@ describe('dsh paste-to-path host route', () => {
         expect(b.out.code).toBe(400);
         // The two switches are separate: turning paste-to-path off says
         // nothing about whether the engine can be configured, so the settings
-        // card's route stays and only this one goes.
+        // card's route stays. The paste path only answers "off": GET says
+        // enabled: false (no 404 for the host to log) and nothing is accepted.
         const withoutPaste = await routeOf({ pasteToPath: false });
         expect(withoutPaste.map((route) => route.name)).toEqual([
+            'modlens-paste',
             'modlens-config',
             'tokens-model-manager',
         ]);
+        const off = fakeRes();
+        await withoutPaste[0].handler(
+            fakeReq('GET', Buffer.alloc(0), '/modlens/paste?model=x') as never,
+            off.res as never,
+        );
+        expect(off.out.code).toBe(200);
+        expect(JSON.parse(off.out.body)).toEqual({ takeover: false, enabled: false });
+        const refused = fakeRes();
+        const png = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 5]);
+        await withoutPaste[0].handler(fakeReq('POST', png) as never, refused.res as never);
+        expect(refused.out.code).toBe(404);
         const withoutBoth = await routeOf({ pasteToPath: false, settingsCard: false });
-        expect(withoutBoth.map((route) => route.name)).toEqual(['tokens-model-manager']);
+        expect(withoutBoth.map((route) => route.name)).toEqual(['modlens-paste', 'tokens-model-manager']);
     });
 
     it('sniffs to the CLI table: near-miss magic bytes are refused, real brands pass', async () => {

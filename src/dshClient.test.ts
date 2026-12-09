@@ -30,12 +30,13 @@ interface Harness {
 }
 
 function loadClient(options: {
-    policy?: (label: string) => { status: number; takeover?: boolean };
+    policy?: (label: string) => { status: number; takeover?: boolean; enabled?: boolean };
     uploadPath?: string;
     postStatus?: number;
 }): Harness {
     const fetchCalls: FetchCall[] = [];
-    const policy = options.policy ?? (() => ({ status: 200, takeover: false }));
+    const policy: (label: string) => { status: number; takeover?: boolean; enabled?: boolean } =
+        options.policy ?? (() => ({ status: 200, takeover: false }));
     const uploadPath = options.uploadPath ?? '/tmp/modlens-test/paste.png';
     const postStatus = options.postStatus ?? 200;
 
@@ -111,7 +112,11 @@ function loadClient(options: {
         return Promise.resolve({
             ok: verdict.status >= 200 && verdict.status < 300,
             status: verdict.status,
-            json: () => Promise.resolve({ takeover: verdict.takeover === true }),
+            json: () =>
+                Promise.resolve({
+                    takeover: verdict.takeover === true,
+                    ...(verdict.enabled === undefined ? {} : { enabled: verdict.enabled }),
+                }),
         });
     };
 
@@ -217,6 +222,25 @@ describe('dsh paste-to-path browser half', () => {
         await harness.settle();
         // The 404 marked the route unavailable: later pastes neither take
         // over nor keep polling the dead endpoint.
+        expect(harness.dispatchPaste(IMAGE).prevented).toBe(false);
+        await harness.settle();
+        expect(harness.fetchCalls.length).toBe(before);
+        expect(harness.insertedText()).toBe('');
+    });
+
+    it('stands down for good when the host answers the route is switched off', async () => {
+        // pasteToPath: false answers 200 { enabled: false } instead of a 404,
+        // so hosts log no failed request; the client must treat it like one.
+        const harness = loadClient({ policy: () => ({ status: 200, takeover: false, enabled: false }) });
+        harness.setModelLabel('DeepSeek-V4-Flash');
+        harness.focusComposer();
+        await harness.settle();
+        const before = harness.fetchCalls.length;
+        expect(before).toBe(1);
+        expect(harness.dispatchPaste(IMAGE).prevented).toBe(false);
+        harness.setModelLabel('Another Model');
+        harness.focusComposer();
+        await harness.settle();
         expect(harness.dispatchPaste(IMAGE).prevented).toBe(false);
         await harness.settle();
         expect(harness.fetchCalls.length).toBe(before);

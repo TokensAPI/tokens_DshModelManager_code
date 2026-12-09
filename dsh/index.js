@@ -774,14 +774,19 @@ export function apply(ctx, config = {}) {
   // stays untouched, and the plugin itself never waits on it).
   if (typeof ctx.inject === 'function') {
     ctx.inject(['webServer'], (scope) => {
-      if (config.pasteToPath !== false) {
-        try {
+      try {
+        if (config.pasteToPath !== false) {
           // scope carries webServer; the plugin's own ctx carries llm for the
           // takeover verdicts.
           registerPasteRoute(scope, ctx, ownProviders, config)
-        } catch (error) {
-          console.error(`[modlens] paste-to-path route skipped: ${error}`)
+        } else {
+          // Switched off (the TokensCowork product layer does this): the
+          // browser half still asks once, so answer "off" instead of leaving
+          // it a 404, which every host logs as a failed page request.
+          registerPasteOffRoute(scope)
         }
+      } catch (error) {
+        console.error(`[modlens] paste-to-path route skipped: ${error}`)
       }
       // Same web server, a separate switch: turning paste-to-path off is a
       // statement about how images enter, not about whether the engine can
@@ -1247,6 +1252,28 @@ function onCatalogChange(bus, listener) {
 
 // Verdicts are stable for the lifetime of a model route but the inventory can
 // grow (llm-pi-ai mounts after settings load), so cache briefly, not forever.
+/**
+ * The paste route while paste-to-path is switched off. GET answers
+ * `{ takeover: false, enabled: false }` so the browser half stands down for
+ * the page's lifetime; every other request is a 404, exactly as if the route
+ * did not exist. No image is ever accepted here.
+ */
+function registerPasteOffRoute(ctx) {
+  ctx.webServer.register({
+    name: 'modlens-paste',
+    kind: 'exact',
+    path: '/modlens/paste',
+    handler: async (req, res) => {
+      if (req.method !== 'GET') {
+        res.writeHead(404).end()
+        return
+      }
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ takeover: false, enabled: false }))
+    },
+  })
+}
+
 const PASTE_VERDICT_TTL_MS = 15_000
 const PASTE_VERDICT_CAP = 32
 
@@ -3142,6 +3169,15 @@ const MAX_MODEL_COUNT = 1000
 const MAX_MODEL_ID_LENGTH = 160
 const MAX_ENDPOINT_TYPE_COUNT = 16
 const MAX_MODEL_TOKEN_LIMIT = 16_000_000
+/**
+ * Output cap for a TokensAPI model whose catalogue entry carries no limit.
+ * llm-pi-ai fills an unsized model from the route's `defaultMaxTokens`, and
+ * DSH 0.2.2 raised that default from 32K to 128K, which TokensAPI's models
+ * refuse. Declaring it on the route keeps 0.2.1 (whose default already was
+ * 32K) unchanged and pins 0.2.3 to the same answer.
+ */
+export const TOKENSAPI_DEFAULT_MAX_TOKENS = 32_768
+
 const KNOWN_MODEL_CAPACITIES = Object.freeze({
   'deepseek-v4-flash': Object.freeze({ contextWindow: 262144, maxTokens: 32768 }),
   // The vision preview of the same model: same family, same price tier on
@@ -4059,6 +4095,7 @@ async function synchronizeMainModelNow(ctx, mainModel, models) {
       api: route.api,
       baseURL: providerBaseURL,
       ...(contextWindow === undefined ? {} : { defaultContextWindow: contextWindow }),
+      defaultMaxTokens: TOKENSAPI_DEFAULT_MAX_TOKENS,
       models: pinModelFirst(conversationModels, mainModel),
     }
     let storedRoute

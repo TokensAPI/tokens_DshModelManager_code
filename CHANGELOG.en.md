@@ -2,6 +2,11 @@
 
 English release notes. The same entries in Chinese are in `CHANGELOG.md`.
 
+## Unreleased (next/dsh-0.2.3)
+
+- The TokensAPI routes (the managed route and the built-in static route) declare `defaultMaxTokens: 32768`. Since DSH 0.2.2 a model without an output limit is requested at 128K, above what TokensAPI accepts; DSH 0.2.1 already defaulted to 32K, so nothing changes there.
+- With paste-to-path switched off (`pasteToPath: false`, as TokensCowork ships it), `/modlens/paste` answers "off" instead of 404, so the page no longer logs a failed request. It still accepts no image.
+
 ## 0.2.32 - 2026-12-03
 
 - Models TokensAPI adds or retires reach the model menu without a restart. Nothing polls: the model list is fetched again on demand — the settings page's refresh, a settings-page read that finds the list older than 10 minutes, or a message that fails because its model was retired. An unchanged list writes no setting.
