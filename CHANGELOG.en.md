@@ -6,6 +6,7 @@ English release notes. The same entries in Chinese are in `CHANGELOG.md`.
 
 - The TokensAPI routes (the managed route and the built-in static route) declare `defaultMaxTokens: 32768`. Since DSH 0.2.2 a model without an output limit is requested at 128K, above what TokensAPI accepts; DSH 0.2.1 already defaulted to 32K, so nothing changes there.
 - With paste-to-path switched off (`pasteToPath: false`, as TokensCowork ships it), `/modlens/paste` answers "off" instead of 404, so the page no longer logs a failed request. It still accepts no image.
+- On DSH 0.2.3, model requests carry `X-Session-Id` (the session id, T0117) through 0.2.3's `llm-pi-ai/request-headers` hook: conversation, compaction and title calls carry it, model discovery does not; a header the route configures itself wins, and an invalid value is left out. DSH 0.2.1 has no such hook; TokensCowork 0.7.x keeps adding it with a build overlay.
 
 ## 0.2.32 - 2026-12-03
 

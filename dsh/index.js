@@ -675,8 +675,39 @@ function watchManagedCredential(ctx, request) {
   })
 }
 
+/**
+ * Model requests carry `X-Session-Id: <session id>` (T0117), so the model
+ * service can group a session's requests. DSH 0.2.3 offers the
+ * `llm-pi-ai/request-headers` waterfall for exactly this: every pi-ai
+ * inference call (conversation, compaction, title; never model discovery)
+ * passes its headers through it, for every route. DSH 0.2.1 has no such hook
+ * and never emits it; TokensCowork 0.7.x adds the header there with a build
+ * overlay instead. A header the route configured itself (any case) wins; a
+ * value that is not visible ASCII of at most 256 characters is left out
+ * rather than altered, so a request never fails over it.
+ */
+function registerSessionIdHeader(ctx) {
+  if (typeof ctx.on !== 'function') return
+  ctx.on('llm-pi-ai/request-headers', (request, _headers, next) => {
+    const headers = next()
+    const value = sessionHeaderValue(request?.sessionId)
+    if (value !== undefined && typeof headers?.has === 'function' && !headers.has('x-session-id')) {
+      headers.set('X-Session-Id', value)
+    }
+    return headers
+  })
+}
+
+/** The session id as a header value, or undefined when it cannot be sent unaltered. */
+export function sessionHeaderValue(sessionId) {
+  if (sessionId === undefined || sessionId === null) return undefined
+  const value = String(sessionId).trim()
+  return value.length > 0 && value.length <= 256 && /^[\x21-\x7e]+$/u.test(value) ? value : undefined
+}
+
 export function apply(ctx, config = {}) {
   const managed = managerRuntime(ctx)
+  registerSessionIdHeader(ctx)
   // Every model call passes through the Host's llm/stream waterfall. A call to
   // a TokensAPI route made while a route switch is still being written waits
   // for it here, so it goes out with the protocol the user just picked.
@@ -5233,6 +5264,7 @@ function registerConfigRoute(ctx) {
 // both rather than through the HTTP route.
 export const __config = { engineSummary, applyEngineSettings, modlensConfigPath }
 export const __modelManager = {
+  registerSessionIdHeader,
   managerSettingsAdapter: (ctx) => managerRuntime(ctx).settings,
   // Settled once every refresh a credential change queued has run; the way
   // __paste.settled exposes the sweeper's tail.

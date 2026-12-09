@@ -3745,13 +3745,6 @@ describe('models TokensAPI no longer offers (T0064)', () => {
         expect(patch).not.toMatch(/model: deepseek-v4-flash\s*$/m);
     });
 
-    it('caps unsized models on the static TokensAPI route at 32K output', () => {
-        // DSH 0.2.2+ defaults an unsized model to 128K output; 0.2.1 defaulted
-        // to 32K. The route declares it so both hosts send the same cap.
-        const patch = fs.readFileSync(path.join(__dirname, '..', 'cordis.patch.yml'), 'utf-8');
-        expect(patch).toMatch(/^\s+defaultMaxTokens: 32768$/m);
-    });
-
     it('routes the default straight to TokensAPI, never through the vision bridge', async () => {
         const { ctx, selections } = startWith({});
         const status = await __modelManager.modelManagerStatus(ctx, VALID_RESPONSE);
@@ -4887,5 +4880,14 @@ describe('catalogue refresh while Desktop stays open (T0116)', () => {
         expect(gone({ message: '404 page not found' })).toBe(false);
         expect(gone({ message: '503 Service Unavailable' })).toBe(false);
         expect(gone(undefined)).toBe(false);
+    });
+});
+
+describe('TokensAPI output limit (DSH 0.2.3)', () => {
+    it('caps unsized models on the static TokensAPI route at 32K output', () => {
+        // DSH 0.2.2+ defaults an unsized model to 128K output; 0.2.1 defaulted
+        // to 32K. The route declares it so both hosts send the same cap.
+        const patch = fs.readFileSync(path.join(__dirname, '..', 'cordis.patch.yml'), 'utf-8');
+        expect(patch).toMatch(/^\s+defaultMaxTokens: 32768$/m);
     });
 });

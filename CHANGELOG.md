@@ -4,6 +4,7 @@
 
 - TokensAPI 线路（托管路由与内置静态路由）声明 `defaultMaxTokens: 32768`：DSH 0.2.2 起没有标注输出上限的模型默认按 128K 请求，超过 TokensAPI 上限；DSH 0.2.1 默认本来就是 32K，行为不变。
 - 关掉「粘贴转路径」（`pasteToPath: false`，TokensCowork 默认如此）时，`/modlens/paste` 不再返回 404，而是回答「已关闭」，页面不再记一条失败请求；仍不接收任何图片。
+- DSH 0.2.3 上模型请求带 `X-Session-Id`（会话 id，T0117）：挂在 0.2.3 的 `llm-pi-ai/request-headers` 钩子上，对话、压缩、标题请求都带，列模型不带；路由自己配置的同名头优先，非法值不加。DSH 0.2.1 没有这个钩子，0.7.x 仍由构建覆盖负责。
 
 ## 0.2.32 - 2026-12-03
 
