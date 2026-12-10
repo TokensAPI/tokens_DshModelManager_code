@@ -23,7 +23,7 @@ import { spawnSync } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { loadCases } from './run-functional-cases.mjs';
+import { hostModuleEnv, loadCases } from './run-functional-cases.mjs';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -90,7 +90,9 @@ function checkOneHost(root, cases) {
     // One value in, two names out: the files added for T0047 read
     // DSH_HOST_ROOT, the three that predate it read DSH_RUNTIME_ROOT. The gate
     // only ever sets the former.
-    const env = { ...process.env, DSH_HOST_ROOT: root, DSH_RUNTIME_ROOT: root };
+    // NODE_PATH: the Host's module tree, as an installed copy of this plugin
+    // sees it (see hostModuleEnv).
+    const env = hostModuleEnv({ ...process.env, DSH_HOST_ROOT: root, DSH_RUNTIME_ROOT: root });
     delete env.DSH_HOST_ROOTS;
     const statuses = new Map();
     const reasons = new Map();

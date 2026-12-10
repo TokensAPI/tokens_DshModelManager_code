@@ -86,8 +86,17 @@ test(
         }
         // And the Host artifacts come from the staged tree, not from this
         // repo's devDependencies, which also carry a schemastery.
+        // A staged desktop Host carries its packages inside its own tree; the
+        // 0.8 gate's Host root links each `@deepseek-ai/*` package to the
+        // staging workspace instead. Either way the package must be the one the
+        // Host root itself names, never a copy this checkout installed.
         const llm = realpathSync(hostRequire().resolve('@deepseek-ai/dsh-llm'));
-        assert.ok(inside(root, llm), `${llm} must come from the Host at ${root}`);
+        const hostLlm = realpathSync(join(root, 'node_modules', '@deepseek-ai', 'dsh-llm'));
+        assert.ok(!inside(CHECKOUT, llm), `${llm} must not come from this checkout`);
+        assert.ok(
+            inside(root, llm) || inside(hostLlm, llm),
+            `${llm} must come from the Host at ${root}`,
+        );
         const { version } = hostLine();
         t.diagnostic(`plugin ${realpathSync(join(CHECKOUT, 'dsh', 'index.js'))}`);
         t.diagnostic(`Host DSH ${version} at ${root}`);
@@ -479,13 +488,25 @@ test(
         }
         const { assertObjectJsonSchema, validateJsonSchemaValue } =
             await hostLoad('@deepseek-ai/dsh-tools');
-        const tool = host.ctx.tools.schemas().find((entry) => entry.name === 'modlens_read_image');
+        // DSH 0.2.1 lists registrations through `tools.schemas()` and renders
+        // the wire through `tools.wireSchemas()`; 0.2.3 lists them through
+        // `tools.getAll()` and renders the wire in the system prompt assembly
+        // the agent loop sends. Each line is asked through its own reader.
+        const registered =
+            typeof host.ctx.tools.schemas === 'function'
+                ? host.ctx.tools.schemas()
+                : host.ctx.tools.getAll();
+        const tool = registered.find((entry) => entry.name === 'modlens_read_image');
         assert.ok(tool, 'the Host must carry the plugin tool registration');
         // The Host's own admission over the schema the plugin shipped. It also
         // reaches the model: the same definition has to survive the Host's wire
         // rendering, which is what an agent would be offered.
         assertObjectJsonSchema(tool.parameters);
-        assert.ok(host.ctx.tools.wireSchemas().knownNames.includes('modlens_read_image'));
+        const offered =
+            typeof host.ctx.tools.wireSchemas === 'function'
+                ? host.ctx.tools.wireSchemas().knownNames
+                : (await host.ctx.systemPrompt.assemble()).tools.map((entry) => entry.name);
+        assert.ok(offered.includes('modlens_read_image'));
         // The Host's own value validator over the plugin's own schema, both
         // ways. It is total and answers with path-qualified violations, so an
         // empty list is the acceptance.

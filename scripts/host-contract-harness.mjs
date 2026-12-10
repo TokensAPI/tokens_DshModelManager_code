@@ -29,7 +29,8 @@
 // Context, the real `SettingsProvider` behind an in-memory persist, and the
 // plugin entered through its own exported `apply`. Every case states which mode
 // it ran in, so a green run is never mistaken for a profile run.
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -92,6 +93,66 @@ export function hostLine() {
     const version = hostRequire()('@deepseek-ai/dsh-llm/package.json').version;
     return { version, line: /^0\.1\./.test(version) ? '0.1' : '0.2' };
 }
+
+/**
+ * Import a Host package that only some lines ship.
+ * @param name - the package specifier.
+ * @returns the module namespace, or undefined when this Host does not ship it.
+ */
+export async function optionalHostPackage(name) {
+    let resolved;
+    try {
+        resolved = hostRequire().resolve(name);
+    } catch {
+        return undefined;
+    }
+    return import(pathToFileURL(resolved).href);
+}
+
+/**
+ * The Host's connection package, on lines whose web server admits a request
+ * only through a `webserver/authorize` decision (DSH 0.2.3+). Older lines
+ * answer every route without one, so nothing is mounted there.
+ * @returns the connection module, or undefined when the Host needs none.
+ */
+async function webAdmissionConnection() {
+    const webServer = readFileSync(
+        hostRequire().resolve('@deepseek-ai/dsh-host-webserver'),
+        'utf8',
+    );
+    if (!webServer.includes('webserver/authorize')) return undefined;
+    return optionalHostPackage('@deepseek-ai/dsh-client-connection');
+}
+
+/**
+ * Register the contract caller with the Host's own authentication registry.
+ *
+ * The product admits its renderer through a desktop or token provider whose
+ * credential is a cookie or a shell secret; a contract run has neither, so it
+ * registers one provider of the same kind that admits a per-run secret header
+ * as the owner Peer. The Host/Origin fence, the admission and the Peer are the
+ * Host's own; only the credential is the run's.
+ * @param ctx - the booted Host context.
+ * @returns the headers `hostRequest` sends on every call.
+ */
+async function admitContractCaller(ctx) {
+    await until('the Host connection service', () => ctx.get('connection') !== undefined, 400);
+    const secret = randomUUID();
+    const peer = ctx.connection.createPeer({ principal: { kind: 'owner' } });
+    ctx['connection.authentication'].register({
+        authenticate(request) {
+            const headers = request.headers;
+            const value =
+                typeof headers?.get === 'function'
+                    ? headers.get(CONTRACT_SESSION_HEADER)
+                    : headers?.[CONTRACT_SESSION_HEADER];
+            return value === secret ? peer : undefined;
+        },
+    });
+    return { [CONTRACT_SESSION_HEADER]: secret };
+}
+
+const CONTRACT_SESSION_HEADER = 'x-dsh-contract-session';
 
 /** A 1x1 PNG, the smallest input the Host's image admission accepts. */
 export const ONE_PIXEL_PNG = Buffer.from(
@@ -166,9 +227,25 @@ function release() {
 }
 
 /** The profile patch the shipped `cordis.patch.yml` pins, as loader entries. */
-function profileEntries(home, pluginConfig, defaultModel = MAIN_MODEL) {
+function profileEntries(
+    home,
+    pluginConfig,
+    defaultModel = MAIN_MODEL,
+    projections = false,
+    connection = false,
+    toolRoot = false,
+) {
     return [
         { id: 'config-editor', name: 'cordis:editor' },
+        // DSH 0.2.3 moved per-session state behind a projection registry that
+        // the system prompt and the agent registry inject; the base bundle
+        // mounts it, so a Host that ships it gets it here too.
+        ...(projections ? [{ id: 'session-projection', name: 'cordis:sessionProjections' }] : []),
+        // From DSH 0.2.3 every web route requires an admitted Peer, and the
+        // Host's connection service is what applies the Host/Origin fence and
+        // asks the registered authentication providers. The product mounts it;
+        // without it every route answers 503.
+        ...(connection ? [{ id: 'connection', name: 'cordis:connection' }] : []),
         { id: 'settings', name: 'cordis:settings' },
         {
             id: 'web-server',
@@ -189,6 +266,9 @@ function profileEntries(home, pluginConfig, defaultModel = MAIN_MODEL) {
         { id: 'attachment-local', name: 'cordis:attachmentLocal', config: { dshHome: home } },
         { id: 'system-prompt', name: 'cordis:systemPrompt' },
         { id: 'tools', name: 'cordis:tools' },
+        // DSH 0.2.3 split the root tool registry out of the tool runtime; the
+        // base bundle selects the native one.
+        ...(toolRoot ? [{ id: 'tool-registry-native', name: 'cordis:toolRegistryNative' }] : []),
         { id: 'agents', name: 'cordis:agents' },
         // The real provider plugin the shipped patch configures, with the
         // product's own TokensAPI route. The plugin writes this entry through
@@ -255,6 +335,9 @@ async function profileHost(t, pluginConfig, defaultModel = MAIN_MODEL) {
     const { default: AgentDefaultModel } = await hostLoad('@deepseek-ai/dsh-agent-default-model');
     const piAi = await hostLoad('@deepseek-ai/dsh-llm-pi-ai');
     const plugin = await import(pathToFileURL(PLUGIN_ENTRY).href);
+    const projections = await optionalHostPackage('@deepseek-ai/dsh-session-projection');
+    const connection = await webAdmissionConnection();
+    const toolRoot = await optionalHostPackage('@deepseek-ai/dsh-tool-registry-native');
 
     // A throwaway $DSH_HOME. Never `$DSH_HOME/profiles/node_modules`: dsh owns
     // that path (app-boot's healProfilesModuleFallback wants a symlink or its
@@ -275,7 +358,18 @@ async function profileHost(t, pluginConfig, defaultModel = MAIN_MODEL) {
     );
     writeFileSync(
         join(bundle, 'cordis.patch.yml'),
-        JSON.stringify([{ insert: profileEntries(home, pluginConfig, defaultModel) }]),
+        JSON.stringify([
+            {
+                insert: profileEntries(
+                    home,
+                    pluginConfig,
+                    defaultModel,
+                    projections !== undefined,
+                    connection !== undefined,
+                    toolRoot !== undefined,
+                ),
+            },
+        ]),
     );
     writeFileSync(join(dir, 'cordis.yml'), '[]\n');
     const profile = {
@@ -287,6 +381,8 @@ async function profileHost(t, pluginConfig, defaultModel = MAIN_MODEL) {
         cwd: home,
         home,
         overlays: [],
+        // DSH 0.2.3 renamed the launcher's overlay list.
+        overlayPaths: [],
         telemetryDisabledEnv: undefined,
     };
     const ctx = await boot(
@@ -319,6 +415,9 @@ async function profileHost(t, pluginConfig, defaultModel = MAIN_MODEL) {
                 agentDefaultModel: AgentDefaultModel,
                 piAi,
                 tokensModelManager: plugin,
+                ...(projections === undefined ? {} : { sessionProjections: projections.default }),
+                ...(connection === undefined ? {} : { connection }),
+                ...(toolRoot === undefined ? {} : { toolRegistryNative: toolRoot }),
             });
         },
     );
@@ -326,12 +425,13 @@ async function profileHost(t, pluginConfig, defaultModel = MAIN_MODEL) {
     const hmr = ctx.plugin(Hmr, { root: [], ignored: [], debounce: 0 });
     await hmr.await();
     await ctx.hmr.runExclusive(async () => {});
+    const authHeaders = connection === undefined ? {} : await admitContractCaller(ctx);
     t.after(async () => {
         await ctx.fiber.dispose();
         await release();
         rmSync(home, { recursive: true, force: true });
     });
-    return { ctx, home, dir, plugin, mode: 'profile' };
+    return { ctx, home, dir, plugin, mode: 'profile', authHeaders };
 }
 
 /**
@@ -422,7 +522,7 @@ async function serviceHost(t, pluginConfig, defaultModel = MAIN_MODEL) {
         await release();
         rmSync(home, { recursive: true, force: true });
     });
-    return { ctx, home, dir: undefined, plugin, mode: 'services' };
+    return { ctx, home, dir: undefined, plugin, mode: 'services', authHeaders: {} };
 }
 
 /**
@@ -526,7 +626,10 @@ function serverOrigin(ctx) {
  * @returns `{ status, body, text }`; `body` is undefined for non-JSON answers.
  */
 export async function hostRequest(host, path, init = {}) {
-    const response = await host.hostFetch(new URL(path, host.origin()), init);
+    const response = await host.hostFetch(new URL(path, host.origin()), {
+        ...init,
+        headers: { ...(host.authHeaders ?? {}), ...(init.headers ?? {}) },
+    });
     const text = await response.text();
     let body;
     try {

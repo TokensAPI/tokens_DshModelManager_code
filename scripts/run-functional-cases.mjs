@@ -256,6 +256,30 @@ function runVitest(files) {
     return { payload, exitCode: child.status ?? 1, stderr: child.stderr };
 }
 
+/**
+ * The environment a real-Host contract file runs under.
+ *
+ * Installed, this plugin sits inside the Host's module tree and resolves the
+ * Host's own `@deepseek-ai/dsh-llm` at runtime (hostLlmAdapterBase). A checkout
+ * carries no copy of it, so without this the wrapper would fall back to its
+ * local defaults and HOST-023 would compare those against the Host's base
+ * instead of proving inheritance. NODE_PATH is consulted only after the
+ * checkout's own node_modules, so nothing the checkout ships is shadowed.
+ * @param env - the environment to extend.
+ * @returns a copy with the Host root's node_modules on NODE_PATH, or `env`
+ *   unchanged when no Host is configured.
+ */
+export function hostModuleEnv(env = process.env) {
+    const root = env.DSH_HOST_ROOT ?? env.DSH_RUNTIME_ROOT;
+    if (root === undefined || root.trim() === '') return env;
+    return {
+        ...env,
+        NODE_PATH: [path.join(root, 'node_modules'), env.NODE_PATH]
+            .filter((value) => value !== undefined && value !== '')
+            .join(path.delimiter),
+    };
+}
+
 function runNodeContractTests(files) {
     const statuses = new Map();
     const runs = [];
@@ -263,7 +287,7 @@ function runNodeContractTests(files) {
         const child = spawnSync(
             process.execPath,
             ['--test', '--test-reporter=tap', path.join(ROOT, file)],
-            { cwd: ROOT, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024 },
+            { cwd: ROOT, encoding: 'utf8', env: hostModuleEnv(), maxBuffer: 64 * 1024 * 1024 },
         );
         if (child.error) throw child.error;
         for (const line of child.stdout.split(/\r?\n/u)) {

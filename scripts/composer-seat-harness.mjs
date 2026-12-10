@@ -15,7 +15,7 @@
 //   - `fetch`, so the plugin's `/tokens/model-manager` route is scripted.
 // DSH_RUNTIME_ROOT points at a staged Desktop package directory, which is also
 // where jsdom, React and React DOM come from — the versions the Host runs.
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { createRequire, registerHooks } from 'node:module';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -85,6 +85,40 @@ export function registerStoreDepHooks() {
 }
 
 /**
+ * A `require` over the Host's module tree.
+ *
+ * A staged Desktop (DSH 0.2.1) installs jsdom, React and React DOM at its
+ * root. The 0.8 gate's Host root (DSH 0.2.3) links only the `@deepseek-ai/*`
+ * packages to the staging workspace, where React ships as the model-selection
+ * package's own dependency and jsdom is the workspace's; a name the root does
+ * not answer is resolved from the seat package's real location instead, so it
+ * is still the Host's copy, never one this repository installed.
+ * @param runtimeRoot - the Host root under test.
+ * @returns a require function with a `resolve` of the same reach.
+ */
+export function hostModules(runtimeRoot) {
+    const fromRoot = createRequire(resolve(runtimeRoot, 'package.json'));
+    let fromSeat;
+    const seatRequire = () => {
+        fromSeat ??= createRequire(
+            realpathSync(fromRoot.resolve(`${MODEL_SELECTION}/package.json`)),
+        );
+        return fromSeat;
+    };
+    const pick = (name) => {
+        try {
+            fromRoot.resolve(name);
+            return fromRoot;
+        } catch {
+            return seatRequire();
+        }
+    };
+    const hostRequire = (name) => pick(name)(name);
+    hostRequire.resolve = (name) => pick(name).resolve(name);
+    return hostRequire;
+}
+
+/**
  * Presentation stand-ins for @deepseek-ai/dsh-client-ui-primitives. ModelSelect
  * owns every role and state this harness reads, so these only pass children,
  * refs and DOM props through.
@@ -113,6 +147,8 @@ function primitivesStub(react) {
         IconDataOutlineRegular: icon,
         IconWarningOutlineRegular: icon,
         Input,
+        // DSH 0.2.3's seat tags model badges; presentation only.
+        Tag: ({ children }) => react.createElement('span', null, children),
         MenuGroup: passthrough,
         MenuSurface: passthrough,
         StateDot: ({ state }) => react.createElement('span', { 'data-state': state }),
@@ -158,8 +194,7 @@ function loadBundle(source, filename, resolveModule) {
  * @returns the jsdom window.
  */
 export function openDocument(runtimeRoot) {
-    const hostRequire = createRequire(resolve(runtimeRoot, 'package.json'));
-    const { JSDOM } = hostRequire('jsdom');
+    const { JSDOM } = hostModules(runtimeRoot)('jsdom');
     const dom = new JSDOM('<!doctype html><html><body></body></html>', {
         pretendToBeVisual: true,
         url: 'https://localhost/',
@@ -215,8 +250,9 @@ export async function openComposerSeat({
     selectModel,
     locale = 'zh',
 }) {
-    const hostRequire = createRequire(resolve(runtimeRoot, 'package.json'));
+    const hostRequire = hostModules(runtimeRoot);
     const react = hostRequire('react');
+    const primitives = primitivesStub(react);
     const storeModule = await import(
         pathToFileURL(hostRequire.resolve('@deepseek-ai/dsh-client-store')).href
     );
@@ -234,7 +270,9 @@ export async function openComposerSeat({
                 }
             },
         },
-        '@deepseek-ai/dsh-client-ui-primitives': primitivesStub(react),
+        '@deepseek-ai/dsh-client-ui-primitives': primitives,
+        // DSH 0.2.3 imports the same components through the `/client` face.
+        '@deepseek-ai/dsh-client-ui-primitives/client': primitives,
     };
     const selectionPath = hostRequire.resolve(`${MODEL_SELECTION}/client`);
     const hostClient = loadBundle(readFileSync(selectionPath, 'utf-8'), selectionPath, (id) => {
@@ -290,6 +328,8 @@ export async function openComposerSeat({
     };
     const wire = {
         modelCatalog: async () => ({ ok: true, value: catalog() }),
+        // DSH 0.2.3 reads the catalogue through `remote.models.catalog()`.
+        catalog: async () => ({ ok: true, value: catalog() }),
         selectModel: async (request) => {
             const result = await selectModel(request);
             if (result.ok) {
@@ -313,7 +353,10 @@ export async function openComposerSeat({
     };
     const ctx = {
         sessions,
-        remote: { session: wire, $on: () => () => {} },
+        // DSH 0.2.1 reads the catalogue off `remote.session`; 0.2.3 off
+        // `remote.models` and routes subagent picks through `remote.subagents`
+        // (never reached here: no session is a subagent).
+        remote: { session: wire, models: wire, subagents: {}, $on: () => () => {} },
         on: () => () => {},
         effect: (factory) => factory(),
         get: (name) => (name === 'commandUi' ? { register: () => () => {} } : undefined),
@@ -323,6 +366,8 @@ export async function openComposerSeat({
                 return () => {};
             },
             bind,
+            // DSH 0.2.3: catalogue badges carry locale-keyed text.
+            resolveText: (text) => (typeof text === 'string' ? text : (text?.[locale] ?? '')),
         },
         plugin: () => {},
         inject: (_names, callback) => callback(scope),
@@ -375,12 +420,18 @@ export async function mountSeat(seat) {
     globalThis.document.body.appendChild(container);
     const root = createRoot(container);
     const renderSlot = (_name, _owner, options) => options?.fallback ?? null;
+    // DSH 0.2.3 hands the seat its mobile switch and document portal as
+    // standard props; 0.2.1's seat ignores both.
+    const { createPortal } = seat.hostRequire('react-dom');
+    const Portal = ({ children }) => createPortal(children, globalThis.document.body);
     const Seat = () =>
         react.createElement(seat.Component, {
             locked: false,
             ...seat.face(),
             t: seat.t,
             renderSlot,
+            useMobile: () => false,
+            useDocumentPortal: () => Portal,
         });
     await act(async () => root.render(react.createElement(Seat)));
 

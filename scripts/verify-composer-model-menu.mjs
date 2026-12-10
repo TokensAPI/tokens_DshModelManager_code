@@ -11,6 +11,7 @@
 // the Host, so "the plugin behaves exactly like pure upstream here" is an
 // assertion rather than a claim.
 import assert from 'node:assert/strict';
+import { realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
@@ -354,8 +355,12 @@ test('the staged Host is the one under test', options, async () => {
     const manifest = hostRequire(`${MODEL_SELECTION}/package.json`);
     const where = hostRequire.resolve(`${MODEL_SELECTION}/package.json`);
     console.log(`  ui-model-selection ${manifest.version} from ${runtimeRoot}`);
+    // A staged Desktop installs the package under its root; the 0.8 gate's
+    // Host root links it to the staging workspace. Either way it must be the
+    // package the root itself names.
+    const linked = realpathSync(resolve(runtimeRoot, 'node_modules', MODEL_SELECTION));
     assert.ok(
-        where.startsWith(resolve(runtimeRoot)),
+        where.startsWith(resolve(runtimeRoot)) || where.startsWith(linked),
         'the seat under test must come from DSH_HOST_ROOT',
     );
 });

@@ -101,6 +101,8 @@ async function dsh02LocaleHost(require, load, z, settingsModule) {
         cwd: home,
         home,
         overlays: [],
+        // DSH 0.2.3 renamed the launcher's overlay list.
+        overlayPaths: [],
         telemetryDisabledEnv: undefined,
     };
     const Locale = {
@@ -150,6 +152,45 @@ async function dsh02LocaleHost(require, load, z, settingsModule) {
             await ctx.fiber.dispose();
             rmSync(home, { recursive: true, force: true });
         },
+    };
+}
+
+/**
+ * The Host's detached-session constructor and the store class, on either line.
+ *
+ * DSH 0.2.1 exports `Session.create(id, events)`, the store and
+ * `canonicalHeader` from `dsh-session`. 0.2.3 moved the concrete session, the
+ * store and `canonicalHeader` to `dsh-session-store` and builds a detached
+ * session from in-memory data (`Session.fromData`), the way its own test kit
+ * does. Both are the Host's own classes; nothing here stands in for them.
+ * @param load - imports a Host package.
+ * @returns `{ createSession(id, events?), SessionStore, canonicalHeader }`.
+ */
+async function sessionKit(load) {
+    const session = await load('@deepseek-ai/dsh-session');
+    if (typeof session.Session?.create === 'function') {
+        return {
+            createSession: (id, events) => session.Session.create(session.SessionId(id), events),
+            SessionStore: session.default,
+            canonicalHeader: session.canonicalHeader,
+        };
+    }
+    const store = await load('@deepseek-ai/dsh-session-store');
+    const { ArraySessionData } = await load('@deepseek-ai/dsh-session-data');
+    return {
+        createSession: (id, events) => {
+            const sessionId = session.SessionId(id);
+            const log = session.checkSessionLog(
+                sessionId,
+                session.buildSessionHeader(sessionId),
+                events,
+                undefined,
+                'snapshot',
+            );
+            return store.Session.fromData(new ArraySessionData(log), { mode: 'create' });
+        },
+        SessionStore: store.default,
+        canonicalHeader: store.canonicalHeader,
     };
 }
 
@@ -233,7 +274,7 @@ test('real DSH token-meter can price text and image histories through the plugin
     const load = (name) => import(pathToFileURL(require.resolve(name)));
     const { Context } = await load('@deepseek-ai/cordis');
     const { LlmRuntime, LlmAdapter, createUserMessage } = await load('@deepseek-ai/dsh-llm');
-    const { Session, SessionId, canonicalHeader } = await load('@deepseek-ai/dsh-session');
+    const { createSession, canonicalHeader } = await sessionKit(load);
     const { default: Registry } = await load('@deepseek-ai/dsh-session-projection');
     const { default: TokenMeter } = await load('@deepseek-ai/dsh-token-meter');
     const ctx = new Context();
@@ -265,7 +306,7 @@ test('real DSH token-meter can price text and image histories through the plugin
     );
     const meter = new TokenMeter(ctx);
     for (const withImage of [false, true]) {
-        const session = Session.create(SessionId(`pricing-${withImage}`));
+        const session = createSession(`pricing-${withImage}`);
         const content = [{ type: 'text', text: 'Measure this history before compaction.' }];
         if (withImage)
             content.push({
@@ -305,7 +346,7 @@ test('real DSH manual, pressure and overflow compaction recover on legacy and na
     const { Context } = await load('@deepseek-ai/cordis');
     const { LlmRuntime, LlmAdapter, createUserMessage, createAssistantMessage } =
         await load('@deepseek-ai/dsh-llm');
-    const { default: SessionStore, Session, SessionId } = await load('@deepseek-ai/dsh-session');
+    const { SessionStore, createSession } = await sessionKit(load);
     const { default: Registry } = await load('@deepseek-ai/dsh-session-projection');
     const { default: TokenMeter } = await load('@deepseek-ai/dsh-token-meter');
     const { BasicCompactionEngine } = await load('@deepseek-ai/dsh-compaction-basic');
@@ -425,9 +466,9 @@ test('real DSH manual, pressure and overflow compaction recover on legacy and na
             const events = replayRows.filter(
                 (row) => Number.isInteger(row.seq) && row.seq < failed.seq,
             );
-            session = Session.create(SessionId('private-compaction-replay'), events);
+            session = createSession('private-compaction-replay', events);
         } else {
-            session = Session.create(SessionId('synthetic-compaction-replay'));
+            session = createSession('synthetic-compaction-replay');
             for (let turn = 1; turn <= 3; turn++) {
                 session.append('turn/start', { turn });
                 session.append(
