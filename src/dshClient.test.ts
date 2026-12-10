@@ -429,13 +429,15 @@ describe('legacy settings-card helpers (#39)', () => {
         // anyway would show a failure where the user asked for nothing.
         const off = loadCard(404);
         await new Promise((resolve) => setTimeout(resolve, 10));
-        expect(off.slotRegistrations).toEqual([]);
+        // Only the 「模型」 page, which registers before the start-up status answers.
+        expect(off.slotRegistrations).toEqual(['models']);
     });
 
     it('does not mount the legacy ModLens card when its route answers', async () => {
         const on = loadCard(200);
         await new Promise((resolve) => setTimeout(resolve, 10));
-        expect(on.slotRegistrations).toEqual([]);
+        // Only the 「模型」 page, which registers before the start-up status answers.
+        expect(on.slotRegistrations).toEqual(['models']);
     });
 
     it('leaves no settings.plugin.item entry behind', async () => {

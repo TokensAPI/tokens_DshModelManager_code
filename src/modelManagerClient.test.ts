@@ -2963,3 +2963,171 @@ describe('replaced-model notice (T0064)', () => {
         expect(inject).not.toHaveBeenCalled();
     });
 });
+
+describe('settings page registered before the start-up status answers', () => {
+    afterEach(() => vi.useRealTimers());
+    type Node = { type: unknown; props: Record<string, unknown> | null; children: unknown[] };
+    const texts = (node: unknown): string[] => {
+        if (typeof node === 'string') return [node];
+        if (!node || typeof node !== 'object') return [];
+        if (Array.isArray(node)) return node.flatMap(texts);
+        return texts((node as Node).children);
+    };
+    const findButton = (node: unknown, label: string): Node | undefined => {
+        if (!node || typeof node !== 'object') return undefined;
+        if (Array.isArray(node)) {
+            for (const child of node) {
+                const match = findButton(child, label);
+                if (match) return match;
+            }
+            return undefined;
+        }
+        const element = node as Node;
+        if (element.type === 'button' && element.children.includes(label)) return element;
+        return findButton(element.children, label);
+    };
+
+    function start(fetchMock: unknown) {
+        let definition: { factory: CallableFunction } | undefined;
+        new Function('window', 'document', 'fetch', SOURCE)(
+            {
+                __ModuleLoader__: {
+                    load: (value: { factory: CallableFunction }) => {
+                        definition = value;
+                    },
+                },
+            },
+            { documentElement: { lang: 'zh-CN' } },
+            fetchMock,
+        );
+        let bump = 0;
+        const effects: Array<() => unknown> = [];
+        const react = {
+            useState: (initial: unknown) => [initial, () => bump++],
+            useEffect: (fn: () => unknown) => {
+                effects.push(fn);
+            },
+            useCallback: (fn: unknown) => fn,
+            createElement: (type: unknown, props: Node['props'], ...children: unknown[]): Node => ({
+                type,
+                props,
+                children,
+            }),
+        };
+        const registered: Array<{ meta: Record<string, unknown>; Component: CallableFunction }> =
+            [];
+        const disposers: Array<() => void> = [];
+        const manager = definition?.factory((name: string) =>
+            name === 'react' ? react : {},
+        ).__manager;
+        manager.registerManagerSection({
+            inject: (_services: string[], callback: (scope: Record<string, unknown>) => void) =>
+                callback({
+                    sessions: { list: { getSnapshot: () => ({}) } },
+                    modelDirectories: {},
+                    slots: {
+                        inject: (name: string, body: () => Generator<unknown>) => {
+                            if (name !== 'settings.section') return;
+                            for (const _ of body()) {
+                                // Drain the registration generator like the slot host does.
+                            }
+                        },
+                        register: (meta: Record<string, unknown>, Component: CallableFunction) => {
+                            registered.push({ meta, Component });
+                            return () => {};
+                        },
+                    },
+                }),
+            effect: (factory: () => () => void) => {
+                disposers.push(factory());
+            },
+        });
+        return { registered, effects, disposers, renders: () => bump };
+    }
+
+    it('registers 「模型」 at once, reports a timed-out start-up with a retry, and fills in once it answers', async () => {
+        vi.useFakeTimers();
+        let stalled = true;
+        const fetchMock = vi.fn(async (_url: string, options?: RequestInit) => {
+            if (stalled) {
+                // A busy Host: the request never answers until it is aborted.
+                return await new Promise((_resolve, reject) => {
+                    options?.signal?.addEventListener('abort', () => reject(new Error('aborted')));
+                });
+            }
+            return {
+                ok: true,
+                json: async () => ({
+                    provider: 'TokensAPI',
+                    authenticated: false,
+                    mainModel: 'deepseek-v4.1-flash',
+                }),
+            };
+        });
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+        try {
+            const page = start(fetchMock);
+            expect(page.registered).toHaveLength(1);
+            expect(page.registered[0].meta).toMatchObject({
+                name: 'settings.section',
+                id: 'models',
+                order: 10,
+            });
+            const Gate = page.registered[0].Component;
+            expect(texts(Gate())).toContain('正在加载模型设置…');
+            // Mount: the page subscribes to the start-up.
+            for (const effect of page.effects.splice(0)) effect();
+
+            // The 25 s request limit passes: an error with a retry, never a missing page.
+            await vi.advanceTimersByTimeAsync(25_000);
+            const failed = Gate();
+            expect(texts(failed)).toContain('请求超时，请重试');
+            const retry = findButton(failed, '重试');
+            expect(retry).toBeDefined();
+            expect(page.renders()).toBeGreaterThan(0);
+            expect(error).not.toHaveBeenCalled();
+
+            // The Host settles; the person retries and gets the real page.
+            stalled = false;
+            const onRetry = retry?.props?.onClick as CallableFunction;
+            onRetry();
+            expect(texts(Gate())).toContain('正在加载模型设置…');
+            await vi.advanceTimersByTimeAsync(0);
+            const ready = Gate() as Node;
+            expect(typeof ready.type).toBe('function');
+            expect((ready.type as { name: string }).name).toBe('TokensModelManager');
+            // The scheduled automatic retry was replaced by the manual one.
+            const calls = fetchMock.mock.calls.length;
+            await vi.advanceTimersByTimeAsync(60_000);
+            expect(fetchMock.mock.calls.length).toBe(calls);
+        } finally {
+            warn.mockRestore();
+            error.mockRestore();
+        }
+    });
+
+    it('retries a failed start-up on its own with a growing delay and stops when disposed', async () => {
+        vi.useFakeTimers();
+        const fetchMock = vi.fn(async () => {
+            throw new TypeError('Failed to fetch');
+        });
+        const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+        try {
+            const page = start(fetchMock);
+            await vi.advanceTimersByTimeAsync(0);
+            expect(fetchMock).toHaveBeenCalledTimes(1);
+            await vi.advanceTimersByTimeAsync(2_000);
+            expect(fetchMock).toHaveBeenCalledTimes(2);
+            await vi.advanceTimersByTimeAsync(4_999);
+            expect(fetchMock).toHaveBeenCalledTimes(2);
+            await vi.advanceTimersByTimeAsync(1);
+            expect(fetchMock).toHaveBeenCalledTimes(3);
+            for (const dispose of page.disposers) dispose();
+            await vi.advanceTimersByTimeAsync(120_000);
+            expect(fetchMock).toHaveBeenCalledTimes(3);
+        } finally {
+            warn.mockRestore();
+        }
+    });
+});

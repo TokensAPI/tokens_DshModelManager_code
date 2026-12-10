@@ -1048,6 +1048,8 @@ window.__ModuleLoader__.load({
         filteredVision: 'Vision model {from} is not available in TokensCowork; switched to {to}.',
         filteredFallback: 'Fallback route model {from} is not available in TokensCowork; switched to {to}.',
         offlineDismiss: 'Got it',
+        sectionLoading: 'Loading model settings...',
+        sectionRetry: 'Retry',
       },
       zh: {
         nav: '模型',
@@ -1117,6 +1119,8 @@ window.__ModuleLoader__.load({
         filteredVision: '视觉模型 {from} 在 TokensCowork 中不可用，已切换为 {to}',
         filteredFallback: '备用线路模型 {from} 在 TokensCowork 中不可用，已切换为 {to}',
         offlineDismiss: '知道了',
+        sectionLoading: '正在加载模型设置…',
+        sectionRetry: '重试',
       },
     }
 
@@ -3226,463 +3230,614 @@ window.__ModuleLoader__.load({
     function registerManagerSection(ctx) {
       if (typeof ctx.inject !== 'function') return
       ctx.inject(['slots', 'sessions', 'modelDirectories'], (scope) => {
-        managerFetch('/tokens/model-manager', { cache: 'no-store' })
-          .then((response) => response.json().then((body) => ({ response, body })))
-          .then(({ response, body }) => {
-            if (!response.ok || body?.provider !== 'TokensAPI') return
-            var react = require('react')
-            var initialSelection = activeSelectionFromStatus(body)
-            var desiredMainModel = initialSelection.model
-            var desiredMainProvider = initialSelection.provider
-            var desiredSelectionEnabled = body.authenticated === true
-            var lastActivationKey = ''
-            var managedSelections = new WeakMap()
-            var displayRefreshers = new Set()
-            var refreshDisplays = () => {
-              for (var refresh of displayRefreshers) refresh()
+        var react = require('react')
+        // The 「模型」 page must not depend on the start-up status answering in
+        // time: a Host still busy starting (DSH 0.2.3 can hold its event loop
+        // well past the 25 s request limit) used to leave the page missing
+        // until the next reload. The page is registered at once and fills in
+        // when the start-up lands; until then it says so and offers a retry,
+        // and the start-up keeps retrying on its own.
+        var bootstrap = createStartupBootstrap(() =>
+          managerFetch('/tokens/model-manager', { cache: 'no-store' })
+            .then((response) => response.json().then((body) => ({ response, body })))
+            .then(({ response, body }) => {
+              if (!response.ok || body?.provider !== 'TokensAPI') throw responseError(body)
+              // Wiring the session hooks is not retried: a second pass would
+              // hook the resolver twice. A failure here is a defect, so the
+              // page reports it instead of looping.
+              try {
+                return startManager(body)
+              } catch (error) {
+                console.error(`[tokens-model-manager] settings section skipped: ${error}`)
+                return null
+              }
+            }),
+        )
+        var startManager = (body) => {
+          var initialSelection = activeSelectionFromStatus(body)
+          var desiredMainModel = initialSelection.model
+          var desiredMainProvider = initialSelection.provider
+          var desiredSelectionEnabled = body.authenticated === true
+          var lastActivationKey = ''
+          var managedSelections = new WeakMap()
+          var displayRefreshers = new Set()
+          var refreshDisplays = () => {
+            for (var refresh of displayRefreshers) refresh()
+          }
+          var projectionStops = []
+          // DSH 0.1 reports the selected Session as the list's `current`. DSH 0.2
+          // removed it; the composer instead asks the resolver for the Session
+          // it renders, which the directoryFor hook below records.
+          var composerSessionId = null
+          var currentSessionId = () => scope.sessions?.list?.getSnapshot?.()?.current || composerSessionId
+          var noteComposerSession = (sessionId) => {
+            if (!sessionId || sessionId === composerSessionId) return
+            if (typeof scope.sessions?.subagentAddress === 'function' && scope.sessions.subagentAddress(sessionId))
+              return
+            composerSessionId = sessionId
+            // DSH 0.1 already activates on Session list changes.
+            if (scope.sessions?.list?.getSnapshot?.()?.current) return
+            Promise.resolve()
+              .then(() => activateDesiredSelection(true))
+              .catch((error) => {
+                console.error(`[tokens-model-manager] session model activation skipped: ${error}`)
+              })
+          }
+          // The settings section reports catalog refreshes through this callback.
+          // The Host owns the catalog the composer renders, so there is nothing
+          // left to mirror here; the contract stays so the section keeps working.
+          var synchronizeModelCatalog = () => {}
+          var ensureManagedCatalogProjection = (directory) => {
+            var store = directory?.store
+            if (
+              !store ||
+              typeof store.getSnapshot !== 'function' ||
+              typeof store.update !== 'function' ||
+              typeof store.subscribe !== 'function'
+            ) {
+              return
             }
-            var projectionStops = []
-            // DSH 0.1 reports the selected Session as the list's `current`. DSH 0.2
-            // removed it; the composer instead asks the resolver for the Session
-            // it renders, which the directoryFor hook below records.
-            var composerSessionId = null
-            var currentSessionId = () => scope.sessions?.list?.getSnapshot?.()?.current || composerSessionId
-            var noteComposerSession = (sessionId) => {
-              if (!sessionId || sessionId === composerSessionId) return
-              if (typeof scope.sessions?.subagentAddress === 'function' && scope.sessions.subagentAddress(sessionId))
-                return
-              composerSessionId = sessionId
-              // DSH 0.1 already activates on Session list changes.
-              if (scope.sessions?.list?.getSnapshot?.()?.current) return
-              Promise.resolve()
-                .then(() => activateDesiredSelection(true))
-                .catch((error) => {
-                  console.error(`[tokens-model-manager] session model activation skipped: ${error}`)
-                })
+            if (managedSelections.has(directory)) return
+            var originalSelect = directory.select
+            var providerFamily = (provider) => {
+              if (provider === 'tokensapi' || provider === 'modlens-tokensapi') return 'tokensapi'
+              if (provider === 'tokens-fallback' || provider === 'modlens-tokens-fallback') return 'fallback'
+              return ''
             }
-            // The settings section reports catalog refreshes through this callback.
-            // The Host owns the catalog the composer renders, so there is nothing
-            // left to mirror here; the contract stays so the section keeps working.
-            var synchronizeModelCatalog = () => {}
-            var ensureManagedCatalogProjection = (directory) => {
-              var store = directory?.store
-              if (
-                !store ||
-                typeof store.getSnapshot !== 'function' ||
-                typeof store.update !== 'function' ||
-                typeof store.subscribe !== 'function'
-              ) {
-                return
+            var notifySettingsSelectionChanged = () => {
+              if (typeof document?.dispatchEvent !== 'function') return
+              try {
+                var event = typeof Event === 'function' ? new Event('tokens-model-manager-selection-changed') : null
+                if (event) document.dispatchEvent(event)
+              } catch {
+                // A test host or older browser may not expose Event. The
+                // durable server state is still correct in that case.
               }
-              if (managedSelections.has(directory)) return
-              var originalSelect = directory.select
-              var providerFamily = (provider) => {
-                if (provider === 'tokensapi' || provider === 'modlens-tokensapi') return 'tokensapi'
-                if (provider === 'tokens-fallback' || provider === 'modlens-tokens-fallback') return 'fallback'
-                return ''
+            }
+            var selectFromConversation = async (selection) => {
+              if ((managedSelectionGuards.get(directory) || 0) > 0) {
+                return originalSelect.call(directory, selection)
               }
-              var notifySettingsSelectionChanged = () => {
-                if (typeof document?.dispatchEvent !== 'function') return
-                try {
-                  var event = typeof Event === 'function' ? new Event('tokens-model-manager-selection-changed') : null
-                  if (event) document.dispatchEvent(event)
-                } catch {
-                  // A test host or older browser may not expose Event. The
-                  // durable server state is still correct in that case.
-                }
+              var selectedProvider = typeof selection?.provider === 'string' ? selection.provider : ''
+              var selectedModel = typeof selection?.model === 'string' ? selection.model.trim() : ''
+              var expectedFamily = providerFamily(desiredMainProvider)
+              if (!selectedModel || providerFamily(selectedProvider) !== expectedFamily) {
+                return originalSelect.call(directory, selection)
               }
-              var selectFromConversation = async (selection) => {
-                if ((managedSelectionGuards.get(directory) || 0) > 0) {
-                  return originalSelect.call(directory, selection)
-                }
-                var selectedProvider = typeof selection?.provider === 'string' ? selection.provider : ''
-                var selectedModel = typeof selection?.model === 'string' ? selection.model.trim() : ''
-                var expectedFamily = providerFamily(desiredMainProvider)
-                if (!selectedModel || providerFamily(selectedProvider) !== expectedFamily) {
-                  return originalSelect.call(directory, selection)
-                }
-                if (selectedModel === desiredMainModel && selectedProvider === desiredMainProvider) {
-                  return originalSelect.call(directory, selection)
-                }
-                var previousSelection = hostViewOf(directory)?.current
-                // Settle on the Host's own result, at the Host's own timing: the
-                // composer closes its menu only once select() resolves with
-                // `{ ok: true }`, so anything awaited here keeps the menu open.
-                // Saving to /tokens/model-manager waits for TokensAPI to list its
-                // models and for the route write, which is far too long to hold
-                // the menu for; it runs after the Host has settled instead.
-                var result = await selectDirectory(directory, selection, true)
-                if (result?.ok === false) return result
-                saveMainSelection({ ...selection, provider: selectedProvider, model: selectedModel }, previousSelection)
-                return result
+              if (selectedModel === desiredMainModel && selectedProvider === desiredMainProvider) {
+                return originalSelect.call(directory, selection)
               }
-              // Persist a user's pick outside the composer's select() call. The
-              // Host has already accepted it, so a failure here puts the composer
-              // back the way a failed background route switch does.
-              var saveMainSelection = async (selection, previousSelection) => {
-                // Hold the display on the pick while the catalog reloads under it.
-                optimisticSelection = selection
-                applyDisplay()
-                try {
-                  var response = await managerFetch('/tokens/model-manager', {
-                    method: 'POST',
-                    headers: { 'content-type': 'application/json' },
-                    body: JSON.stringify({
-                      action: 'selectMainModel',
-                      provider: selection.provider,
-                      model: selection.model,
-                    }),
-                  })
-                  var body = await response.json().catch(() => ({}))
-                  if (!response.ok) throw responseError(body, 'save')
-                  var active = activeSelectionFromStatus(body)
-                  if (!active.model || !active.provider) throw managerError('invalidSelection')
-                  desiredMainModel = active.model
-                  desiredMainProvider = active.provider
-                  synchronizeModelCatalog(body.models)
-                  // The Host route now speaks this model's protocol. Reload so the
-                  // composer reads the switched route, and select again when the
-                  // server answered with a different route or model than the pick.
-                  if (typeof directory.load === 'function') await directory.load()
-                  if (active.model !== selection.model || active.provider !== selection.provider) {
-                    await selectDirectory(
-                      directory,
-                      { ...selection, provider: active.provider, model: active.model },
-                      true,
-                    )
-                  }
-                  optimisticSelection = null
-                  refreshDisplays()
-                  notifySettingsSelectionChanged()
-                  followRouteSwitch(active.model, previousSelection)
-                } catch (error) {
-                  console.error(`[tokens-model-manager] saving ${selection.model} failed: ${error?.message || error}`)
-                  if (
-                    previousSelection &&
-                    typeof previousSelection.model === 'string' &&
-                    previousSelection.model &&
-                    typeof previousSelection.provider === 'string' &&
-                    previousSelection.provider
-                  ) {
-                    await selectDirectory(directory, previousSelection, true).catch(() => {})
-                  } else if (typeof directory.load === 'function') {
-                    await directory.load().catch(() => {})
-                  }
-                  optimisticSelection = null
-                  applyDisplay()
-                  notifySettingsSelectionChanged()
-                }
-              }
-              // On DSH 0.2 the route write finishes after select() has resolved.
-              // When it fails, the Host rolls back and model calls report why;
-              // the composer must not keep showing the model that was undone.
-              var followRouteSwitch = (model, previous) => {
-                managerFetch('/tokens/model-manager', {
+              var previousSelection = hostViewOf(directory)?.current
+              // Settle on the Host's own result, at the Host's own timing: the
+              // composer closes its menu only once select() resolves with
+              // `{ ok: true }`, so anything awaited here keeps the menu open.
+              // Saving to /tokens/model-manager waits for TokensAPI to list its
+              // models and for the route write, which is far too long to hold
+              // the menu for; it runs after the Host has settled instead.
+              var result = await selectDirectory(directory, selection, true)
+              if (result?.ok === false) return result
+              saveMainSelection({ ...selection, provider: selectedProvider, model: selectedModel }, previousSelection)
+              return result
+            }
+            // Persist a user's pick outside the composer's select() call. The
+            // Host has already accepted it, so a failure here puts the composer
+            // back the way a failed background route switch does.
+            var saveMainSelection = async (selection, previousSelection) => {
+              // Hold the display on the pick while the catalog reloads under it.
+              optimisticSelection = selection
+              applyDisplay()
+              try {
+                var response = await managerFetch('/tokens/model-manager', {
                   method: 'POST',
                   headers: { 'content-type': 'application/json' },
-                  body: JSON.stringify({ action: 'awaitMainModel' }),
+                  body: JSON.stringify({
+                    action: 'selectMainModel',
+                    provider: selection.provider,
+                    model: selection.model,
+                  }),
                 })
-                  .then((response) => response.json())
-                  .then(async (body) => {
-                    var failure = body?.failure
-                    if (!failure || failure.model !== model) return
-                    console.error(`[tokens-model-manager] switching to ${model} failed: ${failure.message}`)
-                    var status = await managerFetch('/tokens/model-manager', { cache: 'no-store' }).then((response) =>
-                      response.json(),
-                    )
-                    var restored = activeSelectionFromStatus(status)
-                    if (restored.model && restored.provider) {
-                      desiredMainModel = restored.model
-                      desiredMainProvider = restored.provider
-                    }
-                    if (
-                      previous &&
-                      typeof previous.model === 'string' &&
-                      previous.model &&
-                      typeof previous.provider === 'string' &&
-                      previous.provider
-                    ) {
-                      await selectDirectory(directory, previous, true)
-                    }
-                    refreshDisplays()
-                    notifySettingsSelectionChanged()
-                  })
-                  .catch(() => {
-                    // An older Host has no awaitMainModel action; nothing to follow.
-                  })
-              }
-              directory.select = selectFromConversation
-              managedSelections.set(directory, originalSelect)
-              projectionStops.push(() => {
-                if (directory.select === selectFromConversation) directory.select = originalSelect
-                managedSelections.delete(directory)
-              })
-              // The composer store carries a presentation of the Host state:
-              // - one list under a fixed id, so a native/vision route flip does
-              //   not rebuild it;
-              // - the Host's own catalog refreshes (loading) and in-flight
-              //   selections (pending) are not shown, so nothing spins or
-              //   blinks; a refreshed catalog replaces the list only when its
-              //   content changed, and an unchanged one reuses the same arrays.
-              // The Host state itself stays readable through hostViewOf().
-              var applying = false
-              var optimisticSelection = null
-              var host = { groups: null, failures: null, current: null }
-              var shown = null
-              var applyDisplay = () => {
-                if (applying) return
-                var snapshot = store.getSnapshot()
-                // Anything that is not our own last presentation came from the Host.
-                if (!shown || snapshot.groups !== shown.groups) host.groups = snapshot.groups
-                if (!shown || snapshot.failures !== shown.failures) host.failures = snapshot.failures
-                if (!shown || snapshot.current !== shown.current) host.current = snapshot.current
-                var hostBusy = snapshot.status === 'loading' || snapshot.status === 'idle'
-                var groups = shown?.groups
-                var failures = shown?.failures
-                if (!shown || !hostBusy) {
-                  var next = managedDisplayCatalog(host, desiredMainProvider)
-                  var nextGroups = Array.isArray(next.groups) ? next.groups : []
-                  var nextFailures = Array.isArray(next.failures) ? next.failures : []
-                  groups = shown && sameDisplayCatalog(shown.groups, nextGroups) ? shown.groups : nextGroups
-                  failures = shown && sameDisplayCatalog(shown.failures, nextFailures) ? shown.failures : nextFailures
-                }
-                var wanted = optimisticSelection ?? snapshot.pending ?? host.current ?? shown?.current ?? null
-                var current = wanted ? { ...wanted, provider: displayProviderOf(wanted.provider) } : null
-                if (shown?.current && sameSelection(shown.current, current)) current = shown.current
-                var hasList = Array.isArray(groups) && groups.length > 0
-                var status = snapshot.status === 'error' || !hasList ? snapshot.status : 'ready'
-                if (
-                  snapshot.groups === groups &&
-                  snapshot.failures === failures &&
-                  snapshot.current === current &&
-                  snapshot.status === status &&
-                  snapshot.pending == null
-                ) {
-                  shown = { groups, failures, current }
-                  return
-                }
-                applying = true
-                try {
-                  store.update((state) => {
-                    state.groups = groups
-                    state.failures = failures
-                    state.current = current
-                    state.status = status
-                    state.pending = null
-                  })
-                  var after = store.getSnapshot()
-                  shown = { groups: after.groups, failures: after.failures, current: after.current }
-                } finally {
-                  applying = false
-                }
-              }
-              managedHostViews.set(directory, () => {
-                var projected = directory.projected?.getSnapshot?.()
-                return {
-                  groups: host.groups,
-                  failures: host.failures,
-                  current: projected?.next ?? host.current,
-                }
-              })
-              projectionStops.push(() => managedHostViews.delete(directory))
-              var stopDisplay = store.subscribe.call(store, applyDisplay)
-              if (typeof stopDisplay === 'function') projectionStops.push(stopDisplay)
-              displayRefreshers.add(applyDisplay)
-              projectionStops.push(() => displayRefreshers.delete(applyDisplay))
-              applyDisplay()
-              // The composer resolves a directory once per Session but subscribes
-              // to its store on every render, so a subscription marks the Session
-              // on screen, including one reopened from the inject cache.
-              if (directory.sessionId) {
-                var baseSubscribe = store.subscribe
-                var observedSubscribe = function (listener) {
-                  noteComposerSession(directory.sessionId)
-                  return baseSubscribe.call(this, listener)
-                }
-                store.subscribe = observedSubscribe
-                projectionStops.push(() => {
-                  if (store.subscribe === observedSubscribe) store.subscribe = baseSubscribe
-                })
-              }
-            }
-            var activateDesiredSelection = (respectExisting) => {
-              if (!desiredSelectionEnabled) return Promise.resolve(false)
-              var sessionId = currentSessionId()
-              if (!sessionId) return Promise.resolve(false)
-              var activationKey = `${sessionId}\u0000${desiredMainProvider}\u0000${desiredMainModel}`
-              var selectionAlreadyVisible = false
-              try {
-                var directory = scope.modelDirectories?.directoryFor?.(sessionId)
-                ensureManagedCatalogProjection(directory)
-                var snapshot = directory ? hostViewOf(directory) : undefined
-                var provider =
-                  desiredMainProvider === 'tokensapi' ||
-                  desiredMainProvider === 'modlens-tokens-fallback' ||
-                  desiredMainProvider === 'modlens-tokensapi'
-                    ? desiredMainProvider
-                    : 'modlens-tokensapi'
-                selectionAlreadyVisible =
-                  snapshot?.current?.provider === provider &&
-                  snapshot?.current?.model === desiredMainModel &&
-                  Array.isArray(snapshot?.groups) &&
-                  snapshot.groups.some(
-                    (group) =>
-                      group?.id === provider &&
-                      Array.isArray(group.models) &&
-                      group.models.some((model) => model?.id === desiredMainModel),
+                var body = await response.json().catch(() => ({}))
+                if (!response.ok) throw responseError(body, 'save')
+                var active = activeSelectionFromStatus(body)
+                if (!active.model || !active.provider) throw managerError('invalidSelection')
+                desiredMainModel = active.model
+                desiredMainProvider = active.provider
+                synchronizeModelCatalog(body.models)
+                // The Host route now speaks this model's protocol. Reload so the
+                // composer reads the switched route, and select again when the
+                // server answered with a different route or model than the pick.
+                if (typeof directory.load === 'function') await directory.load()
+                if (active.model !== selection.model || active.provider !== selection.provider) {
+                  await selectDirectory(
+                    directory,
+                    { ...selection, provider: active.provider, model: active.model },
+                    true,
                   )
-              } catch {
-                selectionAlreadyVisible = false
+                }
+                optimisticSelection = null
+                refreshDisplays()
+                notifySettingsSelectionChanged()
+                followRouteSwitch(active.model, previousSelection)
+              } catch (error) {
+                console.error(`[tokens-model-manager] saving ${selection.model} failed: ${error?.message || error}`)
+                if (
+                  previousSelection &&
+                  typeof previousSelection.model === 'string' &&
+                  previousSelection.model &&
+                  typeof previousSelection.provider === 'string' &&
+                  previousSelection.provider
+                ) {
+                  await selectDirectory(directory, previousSelection, true).catch(() => {})
+                } else if (typeof directory.load === 'function') {
+                  await directory.load().catch(() => {})
+                }
+                optimisticSelection = null
+                applyDisplay()
+                notifySettingsSelectionChanged()
               }
-              if (activationKey === lastActivationKey && selectionAlreadyVisible) return Promise.resolve(false)
-              lastActivationKey = activationKey
-              return Promise.resolve(
-                synchronizeCurrentSessionModel(
-                  scope.sessions,
-                  scope.modelDirectories,
-                  desiredMainModel,
-                  desiredMainProvider,
-                  undefined,
-                  respectExisting === true,
-                  sessionId,
-                ),
-              )
-                .then((activated) => {
-                  try {
-                    ensureManagedCatalogProjection(scope.modelDirectories?.directoryFor?.(sessionId))
-                  } catch {
-                    // The session may have closed while the Host selection was
-                    // settling. Its next activation installs the projection.
+            }
+            // On DSH 0.2 the route write finishes after select() has resolved.
+            // When it fails, the Host rolls back and model calls report why;
+            // the composer must not keep showing the model that was undone.
+            var followRouteSwitch = (model, previous) => {
+              managerFetch('/tokens/model-manager', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ action: 'awaitMainModel' }),
+              })
+                .then((response) => response.json())
+                .then(async (body) => {
+                  var failure = body?.failure
+                  if (!failure || failure.model !== model) return
+                  console.error(`[tokens-model-manager] switching to ${model} failed: ${failure.message}`)
+                  var status = await managerFetch('/tokens/model-manager', { cache: 'no-store' }).then((response) =>
+                    response.json(),
+                  )
+                  var restored = activeSelectionFromStatus(status)
+                  if (restored.model && restored.provider) {
+                    desiredMainModel = restored.model
+                    desiredMainProvider = restored.provider
                   }
-                  if (!activated && lastActivationKey === activationKey) lastActivationKey = ''
-                  return activated
-                })
-                .catch((error) => {
-                  if (lastActivationKey === activationKey) lastActivationKey = ''
-                  throw error
-                })
-            }
-            var synchronizeMainSelection = (mainModel, mainProvider) => {
-              desiredMainModel = mainModel
-              desiredMainProvider = mainProvider
-              desiredSelectionEnabled = true
-              lastActivationKey = ''
-              return activateDesiredSelection()
-            }
-            var Section = ModelManagerSection(react, synchronizeMainSelection, synchronizeModelCatalog)
-            // Project every directory as the resolver hands it out, and treat the
-            // Session the composer asks for as current. defineProperty lands on the
-            // service instance itself; assigning through the Cordis proxy would
-            // only reach a per-call shadow.
-            var resolver = scope.modelDirectories
-            if (resolver && typeof resolver.directoryFor === 'function') {
-              var baseDirectoryFor = resolver.directoryFor
-              var ownDirectoryFor = Object.getOwnPropertyDescriptor(resolver, 'directoryFor')
-              var managedDirectoryFor = function (sessionId) {
-                var directory = baseDirectoryFor.call(this, sessionId)
-                try {
-                  ensureManagedCatalogProjection(directory)
-                } catch {
-                  // A directory without a projectable store renders unchanged.
-                }
-                noteComposerSession(sessionId)
-                return directory
-              }
-              Object.defineProperty(resolver, 'directoryFor', {
-                value: managedDirectoryFor,
-                configurable: true,
-                writable: true,
-              })
-              projectionStops.push(() => {
-                if (Object.getOwnPropertyDescriptor(resolver, 'directoryFor')?.value !== managedDirectoryFor) return
-                if (ownDirectoryFor) Object.defineProperty(resolver, 'directoryFor', ownDirectoryFor)
-                else delete resolver.directoryFor
-              })
-              // Composers rendered before this plugin loaded resolved their
-              // directories unhooked; project those now. The store update makes
-              // the composer re-render and subscribe, which marks its Session.
-              try {
-                for (var liveDirectory of resolver.live?.directories?.values ?? []) {
-                  ensureManagedCatalogProjection(liveDirectory)
-                }
-              } catch {
-                // Older resolvers keep no enumerable live directories.
-              }
-            }
-            // Existing sessions retain their own model selection across Host
-            // restarts. Only apply the centrally saved model when a session has
-            // no manual or restored selection of its own.
-            if (body.authenticated === true) {
-              Promise.resolve(activateDesiredSelection(true)).catch((error) => {
-                console.error(`[tokens-model-manager] saved session model activation skipped: ${error}`)
-              })
-            }
-            var stopSessionSelectionSync = null
-            if (typeof scope.sessions?.list?.subscribe === 'function') {
-              stopSessionSelectionSync = scope.sessions.list.subscribe(() => {
-                Promise.resolve(activateDesiredSelection(true)).catch((error) => {
-                  console.error(`[tokens-model-manager] session model activation skipped: ${error}`)
-                })
-              })
-            }
-            // Release the resolver hook and the store projections even when the
-            // Session list exposes no subscription, or disabling the plugin would
-            // leave directoryFor and the projected stores patched for good.
-            if (typeof ctx.effect === 'function') {
-              ctx.effect(
-                () => () => {
-                  if (stopSessionSelectionSync) stopSessionSelectionSync()
-                  for (var stopProjection of projectionStops.splice(0)) stopProjection()
-                },
-                'tokens-model-manager: synchronize selected session model',
-              )
-            }
-            // Mount the settings entry before refreshing the primary catalog,
-            // so a stalled primary cannot keep fallback settings inaccessible.
-            // The same refresh checks a configured fallback route's catalogue
-            // once per run, so it also runs while that route is the active one.
-            var primaryUnloaded = body.channel !== 'official' && body.modelsAvailable === false
-            var fallbackUnchecked = body.official?.configured === true && body.official?.modelsChecked === false
-            if (body.authenticated === true && (primaryUnloaded || fallbackUnchecked)) {
-              managerFetch('/tokens/model-manager?refresh=1', { cache: 'no-store' })
-                .then((response) => response.json().then((refreshed) => ({ response, refreshed })))
-                .then(({ response, refreshed }) => {
-                  if (!response.ok || refreshed?.provider !== 'TokensAPI') return
-                  synchronizeModelCatalog(refreshed.models)
-                  // The refresh replaced a model the catalogue dropped: move
-                  // sessions that follow the default onto the replacement.
-                  var refreshedSelection = activeSelectionFromStatus(refreshed)
                   if (
-                    refreshed.authenticated === true &&
-                    refreshedSelection.model &&
-                    (refreshedSelection.model !== desiredMainModel ||
-                      refreshedSelection.provider !== desiredMainProvider)
+                    previous &&
+                    typeof previous.model === 'string' &&
+                    previous.model &&
+                    typeof previous.provider === 'string' &&
+                    previous.provider
                   ) {
-                    return synchronizeMainSelection(refreshedSelection.model, refreshedSelection.provider)
+                    await selectDirectory(directory, previous, true)
                   }
+                  refreshDisplays()
+                  notifySettingsSelectionChanged()
                 })
-                .catch((error) => {
-                  console.error(`[tokens-model-manager] catalog refresh after start-up skipped: ${error}`)
+                .catch(() => {
+                  // An older Host has no awaitMainModel action; nothing to follow.
                 })
             }
-            mountModelNoticeToast(scope)
-            scope.slots.inject('settings.section', function* () {
-              yield scope.slots.register(
-                {
-                  name: 'settings.section',
-                  id: 'models',
-                  order: 10,
-                  label: () => managerLabels().nav,
-                  inject: () => ({}),
-                },
-                Section,
-              )
+            directory.select = selectFromConversation
+            managedSelections.set(directory, originalSelect)
+            projectionStops.push(() => {
+              if (directory.select === selectFromConversation) directory.select = originalSelect
+              managedSelections.delete(directory)
             })
-          })
-          .catch((error) => {
-            console.error(`[tokens-model-manager] settings section skipped: ${error}`)
-          })
+            // The composer store carries a presentation of the Host state:
+            // - one list under a fixed id, so a native/vision route flip does
+            //   not rebuild it;
+            // - the Host's own catalog refreshes (loading) and in-flight
+            //   selections (pending) are not shown, so nothing spins or
+            //   blinks; a refreshed catalog replaces the list only when its
+            //   content changed, and an unchanged one reuses the same arrays.
+            // The Host state itself stays readable through hostViewOf().
+            var applying = false
+            var optimisticSelection = null
+            var host = { groups: null, failures: null, current: null }
+            var shown = null
+            var applyDisplay = () => {
+              if (applying) return
+              var snapshot = store.getSnapshot()
+              // Anything that is not our own last presentation came from the Host.
+              if (!shown || snapshot.groups !== shown.groups) host.groups = snapshot.groups
+              if (!shown || snapshot.failures !== shown.failures) host.failures = snapshot.failures
+              if (!shown || snapshot.current !== shown.current) host.current = snapshot.current
+              var hostBusy = snapshot.status === 'loading' || snapshot.status === 'idle'
+              var groups = shown?.groups
+              var failures = shown?.failures
+              if (!shown || !hostBusy) {
+                var next = managedDisplayCatalog(host, desiredMainProvider)
+                var nextGroups = Array.isArray(next.groups) ? next.groups : []
+                var nextFailures = Array.isArray(next.failures) ? next.failures : []
+                groups = shown && sameDisplayCatalog(shown.groups, nextGroups) ? shown.groups : nextGroups
+                failures = shown && sameDisplayCatalog(shown.failures, nextFailures) ? shown.failures : nextFailures
+              }
+              var wanted = optimisticSelection ?? snapshot.pending ?? host.current ?? shown?.current ?? null
+              var current = wanted ? { ...wanted, provider: displayProviderOf(wanted.provider) } : null
+              if (shown?.current && sameSelection(shown.current, current)) current = shown.current
+              var hasList = Array.isArray(groups) && groups.length > 0
+              var status = snapshot.status === 'error' || !hasList ? snapshot.status : 'ready'
+              if (
+                snapshot.groups === groups &&
+                snapshot.failures === failures &&
+                snapshot.current === current &&
+                snapshot.status === status &&
+                snapshot.pending == null
+              ) {
+                shown = { groups, failures, current }
+                return
+              }
+              applying = true
+              try {
+                store.update((state) => {
+                  state.groups = groups
+                  state.failures = failures
+                  state.current = current
+                  state.status = status
+                  state.pending = null
+                })
+                var after = store.getSnapshot()
+                shown = { groups: after.groups, failures: after.failures, current: after.current }
+              } finally {
+                applying = false
+              }
+            }
+            managedHostViews.set(directory, () => {
+              var projected = directory.projected?.getSnapshot?.()
+              return {
+                groups: host.groups,
+                failures: host.failures,
+                current: projected?.next ?? host.current,
+              }
+            })
+            projectionStops.push(() => managedHostViews.delete(directory))
+            var stopDisplay = store.subscribe.call(store, applyDisplay)
+            if (typeof stopDisplay === 'function') projectionStops.push(stopDisplay)
+            displayRefreshers.add(applyDisplay)
+            projectionStops.push(() => displayRefreshers.delete(applyDisplay))
+            applyDisplay()
+            // The composer resolves a directory once per Session but subscribes
+            // to its store on every render, so a subscription marks the Session
+            // on screen, including one reopened from the inject cache.
+            if (directory.sessionId) {
+              var baseSubscribe = store.subscribe
+              var observedSubscribe = function (listener) {
+                noteComposerSession(directory.sessionId)
+                return baseSubscribe.call(this, listener)
+              }
+              store.subscribe = observedSubscribe
+              projectionStops.push(() => {
+                if (store.subscribe === observedSubscribe) store.subscribe = baseSubscribe
+              })
+            }
+          }
+          var activateDesiredSelection = (respectExisting) => {
+            if (!desiredSelectionEnabled) return Promise.resolve(false)
+            var sessionId = currentSessionId()
+            if (!sessionId) return Promise.resolve(false)
+            var activationKey = `${sessionId}\u0000${desiredMainProvider}\u0000${desiredMainModel}`
+            var selectionAlreadyVisible = false
+            try {
+              var directory = scope.modelDirectories?.directoryFor?.(sessionId)
+              ensureManagedCatalogProjection(directory)
+              var snapshot = directory ? hostViewOf(directory) : undefined
+              var provider =
+                desiredMainProvider === 'tokensapi' ||
+                desiredMainProvider === 'modlens-tokens-fallback' ||
+                desiredMainProvider === 'modlens-tokensapi'
+                  ? desiredMainProvider
+                  : 'modlens-tokensapi'
+              selectionAlreadyVisible =
+                snapshot?.current?.provider === provider &&
+                snapshot?.current?.model === desiredMainModel &&
+                Array.isArray(snapshot?.groups) &&
+                snapshot.groups.some(
+                  (group) =>
+                    group?.id === provider &&
+                    Array.isArray(group.models) &&
+                    group.models.some((model) => model?.id === desiredMainModel),
+                )
+            } catch {
+              selectionAlreadyVisible = false
+            }
+            if (activationKey === lastActivationKey && selectionAlreadyVisible) return Promise.resolve(false)
+            lastActivationKey = activationKey
+            return Promise.resolve(
+              synchronizeCurrentSessionModel(
+                scope.sessions,
+                scope.modelDirectories,
+                desiredMainModel,
+                desiredMainProvider,
+                undefined,
+                respectExisting === true,
+                sessionId,
+              ),
+            )
+              .then((activated) => {
+                try {
+                  ensureManagedCatalogProjection(scope.modelDirectories?.directoryFor?.(sessionId))
+                } catch {
+                  // The session may have closed while the Host selection was
+                  // settling. Its next activation installs the projection.
+                }
+                if (!activated && lastActivationKey === activationKey) lastActivationKey = ''
+                return activated
+              })
+              .catch((error) => {
+                if (lastActivationKey === activationKey) lastActivationKey = ''
+                throw error
+              })
+          }
+          var synchronizeMainSelection = (mainModel, mainProvider) => {
+            desiredMainModel = mainModel
+            desiredMainProvider = mainProvider
+            desiredSelectionEnabled = true
+            lastActivationKey = ''
+            return activateDesiredSelection()
+          }
+          var Section = ModelManagerSection(react, synchronizeMainSelection, synchronizeModelCatalog)
+          // Project every directory as the resolver hands it out, and treat the
+          // Session the composer asks for as current. defineProperty lands on the
+          // service instance itself; assigning through the Cordis proxy would
+          // only reach a per-call shadow.
+          var resolver = scope.modelDirectories
+          if (resolver && typeof resolver.directoryFor === 'function') {
+            var baseDirectoryFor = resolver.directoryFor
+            var ownDirectoryFor = Object.getOwnPropertyDescriptor(resolver, 'directoryFor')
+            var managedDirectoryFor = function (sessionId) {
+              var directory = baseDirectoryFor.call(this, sessionId)
+              try {
+                ensureManagedCatalogProjection(directory)
+              } catch {
+                // A directory without a projectable store renders unchanged.
+              }
+              noteComposerSession(sessionId)
+              return directory
+            }
+            Object.defineProperty(resolver, 'directoryFor', {
+              value: managedDirectoryFor,
+              configurable: true,
+              writable: true,
+            })
+            projectionStops.push(() => {
+              if (Object.getOwnPropertyDescriptor(resolver, 'directoryFor')?.value !== managedDirectoryFor) return
+              if (ownDirectoryFor) Object.defineProperty(resolver, 'directoryFor', ownDirectoryFor)
+              else delete resolver.directoryFor
+            })
+            // Composers rendered before this plugin loaded resolved their
+            // directories unhooked; project those now. The store update makes
+            // the composer re-render and subscribe, which marks its Session.
+            try {
+              for (var liveDirectory of resolver.live?.directories?.values ?? []) {
+                ensureManagedCatalogProjection(liveDirectory)
+              }
+            } catch {
+              // Older resolvers keep no enumerable live directories.
+            }
+          }
+          // Existing sessions retain their own model selection across Host
+          // restarts. Only apply the centrally saved model when a session has
+          // no manual or restored selection of its own.
+          if (body.authenticated === true) {
+            Promise.resolve(activateDesiredSelection(true)).catch((error) => {
+              console.error(`[tokens-model-manager] saved session model activation skipped: ${error}`)
+            })
+          }
+          var stopSessionSelectionSync = null
+          if (typeof scope.sessions?.list?.subscribe === 'function') {
+            stopSessionSelectionSync = scope.sessions.list.subscribe(() => {
+              Promise.resolve(activateDesiredSelection(true)).catch((error) => {
+                console.error(`[tokens-model-manager] session model activation skipped: ${error}`)
+              })
+            })
+          }
+          // Release the resolver hook and the store projections even when the
+          // Session list exposes no subscription, or disabling the plugin would
+          // leave directoryFor and the projected stores patched for good.
+          if (typeof ctx.effect === 'function') {
+            ctx.effect(
+              () => () => {
+                if (stopSessionSelectionSync) stopSessionSelectionSync()
+                for (var stopProjection of projectionStops.splice(0)) stopProjection()
+              },
+              'tokens-model-manager: synchronize selected session model',
+            )
+          }
+          // Mount the settings entry before refreshing the primary catalog,
+          // so a stalled primary cannot keep fallback settings inaccessible.
+          // The same refresh checks a configured fallback route's catalogue
+          // once per run, so it also runs while that route is the active one.
+          var primaryUnloaded = body.channel !== 'official' && body.modelsAvailable === false
+          var fallbackUnchecked = body.official?.configured === true && body.official?.modelsChecked === false
+          if (body.authenticated === true && (primaryUnloaded || fallbackUnchecked)) {
+            managerFetch('/tokens/model-manager?refresh=1', { cache: 'no-store' })
+              .then((response) => response.json().then((refreshed) => ({ response, refreshed })))
+              .then(({ response, refreshed }) => {
+                if (!response.ok || refreshed?.provider !== 'TokensAPI') return
+                synchronizeModelCatalog(refreshed.models)
+                // The refresh replaced a model the catalogue dropped: move
+                // sessions that follow the default onto the replacement.
+                var refreshedSelection = activeSelectionFromStatus(refreshed)
+                if (
+                  refreshed.authenticated === true &&
+                  refreshedSelection.model &&
+                  (refreshedSelection.model !== desiredMainModel || refreshedSelection.provider !== desiredMainProvider)
+                ) {
+                  return synchronizeMainSelection(refreshedSelection.model, refreshedSelection.provider)
+                }
+              })
+              .catch((error) => {
+                console.error(`[tokens-model-manager] catalog refresh after start-up skipped: ${error}`)
+              })
+          }
+          mountModelNoticeToast(scope)
+          return Section
+        }
+        var SectionGate = ModelManagerSectionGate(react, bootstrap)
+        scope.slots.inject('settings.section', function* () {
+          yield scope.slots.register(
+            {
+              name: 'settings.section',
+              id: 'models',
+              order: 10,
+              label: () => managerLabels().nav,
+              inject: () => ({}),
+            },
+            SectionGate,
+          )
+        })
+        if (typeof ctx.effect === 'function') {
+          ctx.effect(() => () => bootstrap.dispose(), 'tokens-model-manager: settings start-up')
+        }
+        bootstrap.start()
       })
+    }
+
+    /**
+     * Run a start-up step until it succeeds, with a growing delay between
+     * attempts, and let a page watch it (loading / error / ready).
+     * @param attempt - returns a promise of the ready value.
+     * @param delays - waits in ms after the 1st, 2nd, ... failure; the last repeats.
+     */
+    function createStartupBootstrap(attempt, delays = [2_000, 5_000, 10_000, 30_000]) {
+      var state = { status: 'loading', error: null, value: null }
+      var listeners = new Set()
+      var timer = null
+      var running = false
+      var disposed = false
+      var failures = 0
+      var publish = (next) => {
+        state = next
+        for (var listener of [...listeners]) listener()
+      }
+      var start = () => {
+        if (disposed || running || state.status === 'ready') return
+        clearTimeout(timer)
+        timer = null
+        running = true
+        if (state.status !== 'loading') publish({ status: 'loading', error: null, value: null })
+        var pending
+        try {
+          pending = Promise.resolve(attempt())
+        } catch (error) {
+          pending = Promise.reject(error)
+        }
+        pending.then(
+          (value) => {
+            running = false
+            if (!disposed) publish({ status: 'ready', error: null, value })
+          },
+          (error) => {
+            running = false
+            if (disposed) return
+            var delay = delays[Math.min(failures, delays.length - 1)]
+            failures += 1
+            console.warn(
+              `[tokens-model-manager] settings start-up status failed, retrying in ${Math.round(delay / 1000)} s: ${error}`,
+            )
+            publish({ status: 'error', error, value: null })
+            timer = setTimeout(start, delay)
+          },
+        )
+      }
+      return {
+        start,
+        snapshot: () => state,
+        subscribe(listener) {
+          listeners.add(listener)
+          return () => listeners.delete(listener)
+        },
+        dispose() {
+          disposed = true
+          clearTimeout(timer)
+          listeners.clear()
+        },
+      }
+    }
+
+    /**
+     * The 「模型」 settings page while the start-up status is pending: the
+     * real page once it lands, a loading line before, and the error with a
+     * retry button when it failed. Opening the page retries a failed start-up
+     * at once instead of waiting for the next scheduled attempt.
+     */
+    function ModelManagerSectionGate(react, bootstrap) {
+      var h = react.createElement
+      return function TokensModelManagerGate() {
+        var bump = react.useState(0)[1]
+        react.useEffect(() => {
+          var stop = bootstrap.subscribe(() => bump((count) => count + 1))
+          if (bootstrap.snapshot().status === 'error') bootstrap.start()
+          return stop
+        }, [])
+        var snapshot = bootstrap.snapshot()
+        if (snapshot.status === 'ready' && snapshot.value) return h(snapshot.value)
+        var t = managerLabels()
+        var loading = snapshot.status === 'loading'
+        var message = loading
+          ? t.sectionLoading
+          : snapshot.status === 'error'
+            ? String(snapshot.error?.message || snapshot.error)
+            : managerError('request').message
+        return h(
+          'div',
+          { style: { maxWidth: 760, padding: '8px 0 32px' } },
+          h('h2', { style: { margin: '0 0 8px' } }, t.title),
+          h('p', { style: { margin: '0 0 20px', color: 'var(--dsw-alias-label-secondary, #666)' } }, t.intro),
+          h(
+            'div',
+            {
+              role: loading ? 'status' : 'alert',
+              style: { display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', fontSize: 13 },
+            },
+            h(
+              'span',
+              {
+                style: {
+                  color: loading ? 'var(--dsw-alias-label-secondary, #666)' : 'var(--dsw-alias-state-error-primary)',
+                },
+              },
+              message,
+            ),
+            snapshot.status === 'error'
+              ? h(
+                  'button',
+                  {
+                    type: 'button',
+                    onClick: () => bootstrap.start(),
+                    style: {
+                      padding: '6px 14px',
+                      border: '1px solid var(--dsw-alias-border-l2, #ddd)',
+                      borderRadius: 8,
+                      background: 'transparent',
+                      color: 'inherit',
+                      font: 'inherit',
+                      cursor: 'pointer',
+                    },
+                  },
+                  t.sectionRetry,
+                )
+              : null,
+          ),
+        )
+      }
     }
 
     function apply(ctx) {
