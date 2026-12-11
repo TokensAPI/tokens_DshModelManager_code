@@ -2195,7 +2195,10 @@ describe('dsh paste-to-path host route', () => {
         await withoutPaste[0].handler(fakeReq('POST', png) as never, refused.res as never);
         expect(refused.out.code).toBe(404);
         const withoutBoth = await routeOf({ pasteToPath: false, settingsCard: false });
-        expect(withoutBoth.map((route) => route.name)).toEqual(['modlens-paste', 'tokens-model-manager']);
+        expect(withoutBoth.map((route) => route.name)).toEqual([
+            'modlens-paste',
+            'tokens-model-manager',
+        ]);
     });
 
     it('sniffs to the CLI table: near-miss magic bytes are refused, real brands pass', async () => {

@@ -231,7 +231,9 @@ describe('dsh paste-to-path browser half', () => {
     it('stands down for good when the host answers the route is switched off', async () => {
         // pasteToPath: false answers 200 { enabled: false } instead of a 404,
         // so hosts log no failed request; the client must treat it like one.
-        const harness = loadClient({ policy: () => ({ status: 200, takeover: false, enabled: false }) });
+        const harness = loadClient({
+            policy: () => ({ status: 200, takeover: false, enabled: false }),
+        });
         harness.setModelLabel('DeepSeek-V4-Flash');
         harness.focusComposer();
         await harness.settle();
