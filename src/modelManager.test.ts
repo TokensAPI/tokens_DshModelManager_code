@@ -12,6 +12,7 @@ import {
     createManagerConfig,
     DEEPSEEK_OFFICIAL,
     TOKENSAPI,
+    TOKENSAPI_DEFAULT_CONTEXT_WINDOW,
     volatileSchemastery,
     // @ts-expect-error The DSH entry is deliberately dependency-free plain JS.
 } from '../dsh/index.js';
@@ -2290,7 +2291,8 @@ describe('TokensAPI model discovery and selection', () => {
             providers: {
                 tokensapi: {
                     api: 'openai-responses',
-                    defaultContextWindow: 262144,
+                    // Never the main model's window: it sizes unsized models.
+                    defaultContextWindow: 128000,
                     models: expect.arrayContaining([
                         expect.objectContaining({
                             id: 'deepseek-v4-flash',
@@ -2307,8 +2309,9 @@ describe('TokensAPI model discovery and selection', () => {
 
     // The Host's catalog reads entry.contextWindow first and compaction sizes
     // its threshold from resolveModelInfo().context.contextWindow, so the
-    // catalogue's context_length must land on both the model entry and the
-    // route default.
+    // catalogue's context_length must land on that model's own entry. The
+    // route default stays conservative: it is what every unsized model gets
+    // (T0133, a 1M main model made every other model 1M).
     it('writes the catalog context_length into the route the Host compacts by', async () => {
         const credential = credentialHarness('tk-context-length', true);
         const values = new Map<string, Record<string, unknown>>([
@@ -2364,7 +2367,7 @@ describe('TokensAPI model discovery and selection', () => {
         ).toMatchObject({
             providers: {
                 tokensapi: {
-                    defaultContextWindow: 1048576,
+                    defaultContextWindow: TOKENSAPI_DEFAULT_CONTEXT_WINDOW,
                     models: expect.arrayContaining([
                         expect.objectContaining({
                             id: 'deepseek-v4-flash',
@@ -2386,6 +2389,117 @@ describe('TokensAPI model discovery and selection', () => {
                 'openai-completions',
             ),
         ).toEqual([expect.objectContaining({ id: 'deepseek-v4-flash', contextWindow: 1048576 })]);
+    });
+
+    it('keeps a 1M main model from sizing the unsized models of the route', async () => {
+        const credential = credentialHarness('tk-context-leak', true);
+        const values = new Map<string, Record<string, unknown>>([
+            [
+                TOKENSAPI.settingsNamespace,
+                { mainModel: 'deepseek-v4.1-flash', visionModel: TOKENSAPI.visionModel },
+            ],
+        ]);
+        const updates: Array<{ namespace: string; patch: Record<string, unknown> }> = [];
+        const settings = {
+            register: (
+                namespace: string,
+                _schema: unknown,
+                options?: { base?: Record<string, unknown> },
+            ) => {
+                if (!values.has(namespace)) values.set(namespace, { ...(options?.base ?? {}) });
+                return { get: () => values.get(namespace) };
+            },
+            get: (namespace: string) => values.get(namespace),
+            update: async (namespace: string, patch: Record<string, unknown>) => {
+                updates.push({ namespace, patch });
+                values.set(namespace, { ...(values.get(namespace) ?? {}), ...patch });
+            },
+        };
+        const ctx = {
+            ...credential.ctx,
+            tools: { register: () => {} },
+            inject: (services: string[], callback: (scope: Record<string, unknown>) => void) => {
+                if (services.includes('settings')) callback({ settings });
+            },
+        };
+        // The live catalogue shape (2026-12-11): only deepseek-v4.1-flash
+        // publishes context_length, every other chat model publishes none.
+        const response = async () => ({
+            status: 200,
+            json: async () => ({
+                data: [
+                    { id: 'deepseek-v4.1-flash', context_length: 1048576 },
+                    { id: 'qwen3.8-flash-next' },
+                    { id: 'glm-5.3-flash' },
+                    { id: 'hy4-flash' },
+                    { id: 'deepseek-v4-flash-vision-exp' },
+                ].map((entry) => ({ ...entry, supported_endpoint_types: ['openai'] })),
+            }),
+        });
+
+        apply(ctx, { settingsCard: false, pasteToPath: false });
+        await expect(__modelManager.modelManagerStatus(ctx, response)).resolves.toMatchObject({
+            mainModel: 'deepseek-v4.1-flash',
+        });
+        const route = () =>
+            (
+                values.get(TOKENSAPI.llmSettingsNamespace) as {
+                    providers: Record<
+                        string,
+                        { defaultContextWindow?: number; models: Array<Record<string, unknown>> }
+                    >;
+                }
+            ).providers.tokensapi;
+        const windows = () =>
+            Object.fromEntries(route().models.map((model) => [model.id, model.contextWindow]));
+        expect(route().defaultContextWindow).toBe(TOKENSAPI_DEFAULT_CONTEXT_WINDOW);
+        expect(TOKENSAPI_DEFAULT_CONTEXT_WINDOW).toBeLessThan(1048576);
+        expect(windows()).toEqual({
+            // Catalogue value wins over the known capacity (262144).
+            'deepseek-v4.1-flash': 1048576,
+            // No catalogue value: the known capacity.
+            'deepseek-v4-flash-vision-exp': 262144,
+            // Neither: no own size, so the route default applies.
+            'qwen3.8-flash-next': undefined,
+            'glm-5.3-flash': undefined,
+            'hy4-flash': undefined,
+        });
+
+        // The composer picks an unsized model; it becomes the main model and
+        // the route must still not size it (or anything else) at 1M.
+        await expect(
+            __modelManager.selectMainModel(
+                ctx,
+                { provider: TOKENSAPI.providerId, model: 'qwen3.8-flash-next' },
+                response,
+            ),
+        ).resolves.toMatchObject({ mainModel: 'qwen3.8-flash-next' });
+        expect(route().defaultContextWindow).toBe(TOKENSAPI_DEFAULT_CONTEXT_WINDOW);
+        expect(windows()['qwen3.8-flash-next']).toBeUndefined();
+        expect(windows()['deepseek-v4.1-flash']).toBe(1048576);
+    });
+
+    it('rewrites a stored route whose default or model size is stale', () => {
+        const desired = {
+            api: 'openai-completions',
+            defaultContextWindow: TOKENSAPI_DEFAULT_CONTEXT_WINDOW,
+            models: [{ id: 'qwen3.8-flash-next', name: 'qwen3.8-flash-next', input: ['text'] }],
+        };
+        expect(__modelManager.sameManagedRoute(structuredClone(desired), desired)).toBe(true);
+        // A route written by 0.2.32 with a 1M main model.
+        expect(
+            __modelManager.sameManagedRoute(
+                { ...structuredClone(desired), defaultContextWindow: 1048576 },
+                desired,
+            ),
+        ).toBe(false);
+        // A size the catalogue stopped publishing must not linger in the entry.
+        expect(
+            __modelManager.sameManagedRoute(
+                { ...desired, models: [{ ...desired.models[0], contextWindow: 1048576 }] },
+                desired,
+            ),
+        ).toBe(false);
     });
 
     it('uses the bridge only for supported text-only model families', () => {
@@ -4878,5 +4992,16 @@ describe('catalogue refresh while Desktop stays open (T0116)', () => {
         expect(gone({ message: '404 page not found' })).toBe(false);
         expect(gone({ message: '503 Service Unavailable' })).toBe(false);
         expect(gone(undefined)).toBe(false);
+    });
+});
+
+describe('TokensAPI context window (T0133)', () => {
+    it('sizes unsized models on the static TokensAPI route at the conservative window', () => {
+        // The plugin's own route write uses the same value; DSH would otherwise
+        // assume 262144 (0.2.1) or 1,000,000 (0.2.3) for them.
+        const patch = fs.readFileSync(path.join(__dirname, '..', 'cordis.patch.yml'), 'utf-8');
+        expect(patch).toMatch(
+            new RegExp(`^\\s+defaultContextWindow: ${TOKENSAPI_DEFAULT_CONTEXT_WINDOW}$`, 'm'),
+        );
     });
 });

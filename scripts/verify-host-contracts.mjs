@@ -28,6 +28,7 @@ import { existsSync, realpathSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { join, relative, resolve, sep } from 'node:path';
 import { test } from 'node:test';
+import { TOKENSAPI_DEFAULT_CONTEXT_WINDOW } from '../dsh/index.js';
 import {
     CHECKOUT,
     hostLine,
@@ -1219,6 +1220,96 @@ test(
         await manager.catalogRefreshSettled();
         t.diagnostic(
             `chat attempts for the failed message=${chatsForFailedMessage}; catalogue reads=${api.hits.filter((url) => url === '/v1/models').length}`,
+        );
+    },
+);
+
+test(
+    'HOST-042 a model TokensAPI does not size keeps its own window after a pick, never the 1M of the main model',
+    options,
+    async (t) => {
+        // T0133. TokensAPI publishes context_length for very few models (on the
+        // reporting account only deepseek-v4.1-flash, at 1048576). The route's
+        // defaultContextWindow is what the Host's pi-ai gives every other
+        // model, and the Host sizes its context meter (request/context, from
+        // prepareCall) and its compaction threshold (resolveModelInfo) from the
+        // result. 0.2.32 wrote the main model's window there, so every other
+        // model read as 1M, and a composer pick kept the stale default.
+        const UNSIZED = 'qwen3.8-flash-next';
+        const OTHERS = ['glm-5.3-flash', 'hy4-flash'];
+        const entries = [
+            { id: MAIN_MODEL, context_length: 1048576 },
+            { id: UNSIZED },
+            ...OTHERS.map((id) => ({ id })),
+        ].map((entry) => ({ ...entry, supported_endpoint_types: ['openai'] }));
+        const { host } = await startOnUserCatalog(
+            t,
+            MAIN_MODEL,
+            {},
+            (status, _selection, route) =>
+                status.modelsAvailable === true && (route === undefined || route.includes(UNSIZED)),
+            entries,
+        );
+        const { llm } = host.ctx;
+        const signal = new AbortController().signal;
+        const windowOf = async (provider, model) =>
+            (await llm.resolveModelInfo(provider, model, signal)).context?.contextWindow;
+        const callWindow = async (provider, model) =>
+            (await llm.prepareCall({ provider, model }, signal)).context?.contextWindow;
+        await until(`pi-ai to size ${MAIN_MODEL} from the catalogue`, async () => {
+            try {
+                return (await windowOf(UPSTREAM, MAIN_MODEL)) === 1048576;
+            } catch {
+                return false;
+            }
+        });
+        // Before the pick: the main model keeps its own 1M, the rest do not.
+        for (const provider of [UPSTREAM, MANAGED]) {
+            assert.equal(
+                await windowOf(provider, MAIN_MODEL),
+                1048576,
+                `${provider}/${MAIN_MODEL}`,
+            );
+            for (const model of [UNSIZED, ...OTHERS]) {
+                assert.equal(
+                    await windowOf(provider, model),
+                    TOKENSAPI_DEFAULT_CONTEXT_WINDOW,
+                    `${provider}/${model}`,
+                );
+            }
+        }
+        // The composer's own POST when the user picks the unsized model.
+        const picked = await hostRequest(host, '/tokens/model-manager', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ action: 'selectMainModel', provider: UPSTREAM, model: UNSIZED }),
+        });
+        assert.equal(picked.status, 200, picked.text);
+        assert.equal(picked.body.mainModel, UNSIZED);
+        const selection = async () =>
+            typeof host.ctx.agentDefaultModel?.currentSelection === 'function'
+                ? host.ctx.agentDefaultModel.currentSelection()
+                : host.ctx.settings.describe().find((row) => row?.ns === 'agent-default-model')
+                      ?.value;
+        await until(
+            'the Host default to follow the pick',
+            async () => (await selection())?.model === UNSIZED,
+        );
+        const current = await selection();
+        if (host.line !== '0.1') {
+            const route = host.ctx.settings.describe().find((row) => row?.ns === 'llm-pi-ai')?.value
+                ?.providers?.[UPSTREAM];
+            assert.equal(route?.defaultContextWindow, TOKENSAPI_DEFAULT_CONTEXT_WINDOW);
+        }
+        // What the context meter shows (the request/context record the agent
+        // loop appends from prepareCall) and what compaction budgets with
+        // (resolveModelInfo), for the selection the Host now holds.
+        assert.equal(await callWindow(current.provider, UNSIZED), TOKENSAPI_DEFAULT_CONTEXT_WINDOW);
+        assert.equal(await windowOf(current.provider, UNSIZED), TOKENSAPI_DEFAULT_CONTEXT_WINDOW);
+        // Switching back still finds the main model's own window.
+        assert.equal(await callWindow(current.provider, MAIN_MODEL), 1048576);
+        t.diagnostic(
+            `${current.provider}/${UNSIZED} window=${TOKENSAPI_DEFAULT_CONTEXT_WINDOW}; ${MAIN_MODEL} window=1048576`,
         );
     },
 );
