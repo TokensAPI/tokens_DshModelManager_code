@@ -3208,6 +3208,22 @@ const MAX_MODEL_TOKEN_LIMIT = 16_000_000
  * 32K) unchanged and pins 0.2.3 to the same answer.
  */
 export const TOKENSAPI_DEFAULT_MAX_TOKENS = 32_768
+/**
+ * Context window for a TokensAPI model that neither its catalogue entry nor
+ * KNOWN_MODEL_CAPACITIES sizes.
+ *
+ * TokensAPI publishes `context_length` for very few models, and the route's
+ * `defaultContextWindow` is what llm-pi-ai gives every other one; the Host
+ * sizes the context meter and the compaction threshold from it. It used to be
+ * the main model's window, so a 1M main model made every unsized model look
+ * (and be budgeted as) 1M. Leaving it out is no answer either: llm-pi-ai then
+ * falls back to its own default, 262,144 on DSH 0.2.1 and 1,000,000 on 0.2.3.
+ * 128,000 is the smallest window the mainstream chat models on TokensAPI ship
+ * with ("128K" in either reading), so an unsized model compacts early rather
+ * than overflowing its real window. A model that publishes its own window
+ * (catalogue or known capacity) is never affected.
+ */
+export const TOKENSAPI_DEFAULT_CONTEXT_WINDOW = 128_000
 
 const KNOWN_MODEL_CAPACITIES = Object.freeze({
   'deepseek-v4-flash': Object.freeze({ contextWindow: 262144, maxTokens: 32768 }),
@@ -3934,6 +3950,9 @@ function managedConversationModels(runtime, models, api) {
   return visible
 }
 
+/** Model fields that size a model; absent means the route default applies. */
+const SIZED_MODEL_FIELDS = Object.freeze(['contextWindow', 'maxTokens'])
+
 /**
  * Whether the stored TokensAPI route already says what a write would say.
  *
@@ -3960,6 +3979,11 @@ function sameManagedRoute(stored, desired) {
   return desired.models.every((entry) => {
     const current = byId.get(entry.id)
     if (!current) return false
+    // A size the catalogue no longer publishes must not survive in the stored
+    // entry: it would keep overriding the route default.
+    for (const key of SIZED_MODEL_FIELDS) {
+      if (!(key in entry) && current[key] !== undefined) return false
+    }
     return Object.entries(entry).every(([key, value]) => JSON.stringify(current[key]) === JSON.stringify(value))
   })
 }
@@ -4109,8 +4133,9 @@ async function synchronizeMainModelNow(ctx, mainModel, models) {
     // The client projection below removes wrapper duplicates and unrelated
     // providers before the catalog reaches the public composer. Put the main
     // model first so sessions without a durable choice receive that default.
-    const selected = models.find((model) => model.id === mainModel)
-    const contextWindow = managedModelContextWindow(selected ?? { id: mainModel })
+    // Each model entry carries its own window (catalogue, then known
+    // capacities). The route default only sizes the rest, so it must never be
+    // borrowed from the main model: every unsized model would inherit it.
     const conversationModels = managedConversationModels(runtime, models, route.api)
     // DSH reserves its provider User-Agent for product attribution and removes
     // a route's configured value before dispatch. TokensAPI's Claude endpoint
@@ -4125,7 +4150,7 @@ async function synchronizeMainModelNow(ctx, mainModel, models) {
       apiKeyEnv: TOKENSAPI.credentialRef,
       api: route.api,
       baseURL: providerBaseURL,
-      ...(contextWindow === undefined ? {} : { defaultContextWindow: contextWindow }),
+      defaultContextWindow: TOKENSAPI_DEFAULT_CONTEXT_WINDOW,
       defaultMaxTokens: TOKENSAPI_DEFAULT_MAX_TOKENS,
       models: pinModelFirst(conversationModels, mainModel),
     }
@@ -5322,6 +5347,7 @@ export const __modelManager = {
   managedModelInput,
   managedModelContextWindow,
   managedModelMaxTokens,
+  sameManagedRoute,
   modelUsesVisionBridge,
   managedVisionMode,
   resolveManagedMainRoute,
