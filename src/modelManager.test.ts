@@ -2292,7 +2292,7 @@ describe('TokensAPI model discovery and selection', () => {
                 tokensapi: {
                     api: 'openai-responses',
                     // Never the main model's window: it sizes unsized models.
-                    defaultContextWindow: 128000,
+                    defaultContextWindow: 262144,
                     models: expect.arrayContaining([
                         expect.objectContaining({
                             id: 'deepseek-v4-flash',
@@ -2310,7 +2310,7 @@ describe('TokensAPI model discovery and selection', () => {
     // The Host's catalog reads entry.contextWindow first and compaction sizes
     // its threshold from resolveModelInfo().context.contextWindow, so the
     // catalogue's context_length must land on that model's own entry. The
-    // route default stays conservative: it is what every unsized model gets
+    // route default stays at 262144: it is what every unsized model gets
     // (T0133, a 1M main model made every other model 1M).
     it('writes the catalog context_length into the route the Host compacts by', async () => {
         const credential = credentialHarness('tk-context-length', true);
@@ -4996,9 +4996,9 @@ describe('catalogue refresh while Desktop stays open (T0116)', () => {
 });
 
 describe('TokensAPI context window (T0133)', () => {
-    it('sizes unsized models on the static TokensAPI route at the conservative window', () => {
-        // The plugin's own route write uses the same value; DSH would otherwise
-        // assume 262144 (0.2.1) or 1,000,000 (0.2.3) for them.
+    it('sizes unsized models on the static TokensAPI route at 256K', () => {
+        // The plugin's own route write uses the same value; DSH 0.2.3 would
+        // otherwise assume 1,000,000 for them.
         const patch = fs.readFileSync(path.join(__dirname, '..', 'cordis.patch.yml'), 'utf-8');
         expect(patch).toMatch(
             new RegExp(`^\\s+defaultContextWindow: ${TOKENSAPI_DEFAULT_CONTEXT_WINDOW}$`, 'm'),

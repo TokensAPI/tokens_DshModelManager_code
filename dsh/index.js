@@ -3150,14 +3150,13 @@ const MAX_MODEL_TOKEN_LIMIT = 16_000_000
  * `defaultContextWindow` is what llm-pi-ai gives every other one; the Host
  * sizes the context meter and the compaction threshold from it. It used to be
  * the main model's window, so a 1M main model made every unsized model look
- * (and be budgeted as) 1M. Leaving it out is no answer either: llm-pi-ai then
- * falls back to its own default, 262,144 on DSH 0.2.1 and 1,000,000 on 0.2.3.
- * 128,000 is the smallest window the mainstream chat models on TokensAPI ship
- * with ("128K" in either reading), so an unsized model compacts early rather
- * than overflowing its real window. A model that publishes its own window
- * (catalogue or known capacity) is never affected.
+ * (and be budgeted as) 1M. 262,144 is what every unsized model had before 1M
+ * accounts existed (DSH 0.2.1's own default). It is written explicitly because
+ * leaving it out would fall back to the Host's default, which DSH 0.2.3 raised
+ * to 1,000,000. A model that publishes its own window (catalogue or known
+ * capacity) is never affected.
  */
-export const TOKENSAPI_DEFAULT_CONTEXT_WINDOW = 128_000
+export const TOKENSAPI_DEFAULT_CONTEXT_WINDOW = 262_144
 
 const KNOWN_MODEL_CAPACITIES = Object.freeze({
   'deepseek-v4-flash': Object.freeze({ contextWindow: 262144, maxTokens: 32768 }),

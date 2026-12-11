@@ -203,7 +203,7 @@ function profileEntries(home, pluginConfig, defaultModel = MAIN_MODEL) {
                         apiKeyEnv: 'TOKENSAPI_API_KEY',
                         api: 'openai-completions',
                         baseURL: 'https://tokensapi.ai/v1',
-                        defaultContextWindow: 128000,
+                        defaultContextWindow: 262144,
                         models: [
                             {
                                 id: defaultModel,
@@ -403,7 +403,7 @@ async function serviceHost(t, pluginConfig, defaultModel = MAIN_MODEL) {
                     apiKeyEnv: 'TOKENSAPI_API_KEY',
                     api: 'openai-completions',
                     baseURL: 'https://tokensapi.ai/v1',
-                    defaultContextWindow: 128000,
+                    defaultContextWindow: 262144,
                     models: [
                         {
                             id: defaultModel,

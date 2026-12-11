@@ -17,8 +17,8 @@
         api: openai-completions
         baseURL: https://tokensapi.ai/v1
         # A model TokensAPI does not size (no context_length, no known capacity)
-        # gets 128K, never a larger model's window (T0133).
-        defaultContextWindow: 128000
+        # gets 262144, never a larger model's window (T0133).
+        defaultContextWindow: 262144
         models:
           - id: deepseek-v4.1-flash
             name: DeepSeek V4.1 Flash
