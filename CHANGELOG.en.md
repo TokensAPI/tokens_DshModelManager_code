@@ -2,6 +2,14 @@
 
 English release notes. The same entries in Chinese are in `CHANGELOG.md`.
 
+## 0.2.34 - 2026-12-11
+
+- One version now serves both DSH 0.2.1 (TokensCowork 0.7) and DSH 0.2.3 (the new base). The 0.2.33 context fix (a model TokensAPI does not size gets 256K instead of the main model's 1M) holds on DSH 0.2.3 as well, and DSH 0.2.3's own 1M default no longer reaches those models.
+- The TokensAPI routes (the managed route and the built-in static route) declare `defaultMaxTokens: 32768`. Since DSH 0.2.2 a model without an output limit is requested at 128K, above what TokensAPI accepts; DSH 0.2.1 already defaulted to 32K, so nothing changes there.
+- With paste-to-path switched off (`pasteToPath: false`, as TokensCowork ships it), `/modlens/paste` answers "off" instead of 404, so the page no longer logs a failed request. It still accepts no image.
+- On DSH 0.2.3, model requests carry `X-Session-Id` (the session id) through 0.2.3's `llm-pi-ai/request-headers` hook: conversation, compaction and title calls carry it, model discovery does not; a header the route configures itself wins, and an invalid value is left out. DSH 0.2.1 has no such hook; TokensCowork 0.7.x keeps adding it with a build overlay.
+- The Models settings page no longer depends on the start-up status request. When the Host was busy starting (on DSH 0.2.3 the first plugin listing can hold it for over ten seconds) that request timed out and the page never appeared until a reload. Now the page is there at once, shows "Loading model settings..." until the status arrives, says why and offers Retry when it fails, and retries on its own after 2, 5, 10 and then every 30 seconds.
+
 ## 0.2.33 - 2026-12-11
 
 - Fix: with an account that has the 1M context enabled and deepseek-v4.1-flash as the main model, switching to another model (qwen3.8-flash-next, glm-5.3-flash, hy4-flash, Claude, GPT and others) still showed a 1M context and compacted as if it had one, so a conversation could outgrow that model's real context length.

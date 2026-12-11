@@ -1,6 +1,6 @@
 {
     "name": "@tokens/dsh-model-manager",
-    "version": "0.2.33",
+    "version": "0.2.34",
     "description": "TokensAPI managed model and vision provider for DeepSeek Harness Desktop",
     "tokenscowork": {
         "displayName": {
