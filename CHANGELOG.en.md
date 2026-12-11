@@ -2,9 +2,12 @@
 
 English release notes. The same entries in Chinese are in `CHANGELOG.md`.
 
-## Unreleased (fix/context-window-0.7, 0.7.x patch candidate)
+## 0.2.33 - 2026-12-11
 
-- Fix: with an account that has the 1M context enabled and deepseek-v4.1-flash as the main model, switching to another model (qwen3.8-flash-next, glm-5.3-flash, hy4-flash, Claude, GPT and others) still showed a 1M context and compacted as if it had one, so a conversation could outgrow that model's real window (T0133). TokensAPI states the context length of only a few models, and every other model used to inherit the main model's window. Now each model uses its own: the length TokensAPI states first, then the plugin's known capacities, and 256K (262144, what every model had before 1M accounts existed) when neither is known. After a switch in a conversation, the context meter and the compaction threshold follow the selected model. This holds on DSH 0.2.1 and 0.2.3 alike.
+- Fix: with an account that has the 1M context enabled and deepseek-v4.1-flash as the main model, switching to another model (qwen3.8-flash-next, glm-5.3-flash, hy4-flash, Claude, GPT and others) still showed a 1M context and compacted as if it had one, so a conversation could outgrow that model's real context length.
+  - A model whose context length TokensAPI returns uses that value; any other model uses 256K.
+  - The main model's context length no longer applies to other models. After a switch in a conversation, the context meter and compaction follow the selected model.
+  - A 1M default saved earlier is corrected automatically, with nothing to do by hand.
 
 ## 0.2.32 - 2026-12-03
 
