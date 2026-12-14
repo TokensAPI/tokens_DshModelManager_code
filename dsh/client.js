@@ -3087,6 +3087,7 @@ window.__ModuleLoader__.load({
       retry,
       respectExisting,
       targetSessionId,
+      outcome,
     ) {
       if (typeof mainModel !== 'string' || mainModel.trim() === '') return false
       var provider =
@@ -3141,6 +3142,9 @@ window.__ModuleLoader__.load({
         // A Session whose history never loaded may still hold a choice.
         if (existingSelection === undefined) return false
         if (existingSelection && typeof existingSelection.model === 'string' && existingSelection.model !== '') {
+          // Tells the caller this Session made its own choice, a verdict that
+          // stays true; a missing directory or unloaded history does not.
+          if (outcome && typeof outcome === 'object') outcome.ownSelection = true
           return false
         }
       }
@@ -3259,6 +3263,17 @@ window.__ModuleLoader__.load({
           var desiredMainProvider = initialSelection.provider
           var desiredSelectionEnabled = body.authenticated === true
           var lastActivationKey = ''
+          // Sessions found holding their own model, per desired model (T0137).
+          // Startup and navigation activations only ever apply the saved model
+          // to a Session without one, so once a Session is known to have its
+          // own choice there is nothing left to decide for that desired model.
+          // Without this, every Session-list notice re-read the Session's
+          // choice, and on DSH 0.2.3 those reads notify the list again: the
+          // renderer spun on microtasks and the window froze.
+          var ownSelectionKeys = new Set()
+          // One startup/navigation activation per Session and desired model at
+          // a time; notices that arrive meanwhile share it.
+          var pendingActivations = new Map()
           var managedSelections = new WeakMap()
           var displayRefreshers = new Set()
           var refreshDisplays = () => {
@@ -3533,6 +3548,12 @@ window.__ModuleLoader__.load({
             var sessionId = currentSessionId()
             if (!sessionId) return Promise.resolve(false)
             var activationKey = `${sessionId}\u0000${desiredMainProvider}\u0000${desiredMainModel}`
+            var respecting = respectExisting === true
+            if (respecting) {
+              if (ownSelectionKeys.has(activationKey)) return Promise.resolve(false)
+              var pending = pendingActivations.get(activationKey)
+              if (pending) return pending
+            }
             var selectionAlreadyVisible = false
             try {
               var directory = scope.modelDirectories?.directoryFor?.(sessionId)
@@ -3559,18 +3580,21 @@ window.__ModuleLoader__.load({
             }
             if (activationKey === lastActivationKey && selectionAlreadyVisible) return Promise.resolve(false)
             lastActivationKey = activationKey
-            return Promise.resolve(
+            var outcome = { ownSelection: false }
+            var activation = Promise.resolve(
               synchronizeCurrentSessionModel(
                 scope.sessions,
                 scope.modelDirectories,
                 desiredMainModel,
                 desiredMainProvider,
                 undefined,
-                respectExisting === true,
+                respecting,
                 sessionId,
+                outcome,
               ),
             )
               .then((activated) => {
+                if (outcome.ownSelection) ownSelectionKeys.add(activationKey)
                 try {
                   ensureManagedCatalogProjection(scope.modelDirectories?.directoryFor?.(sessionId))
                 } catch {
@@ -3584,12 +3608,19 @@ window.__ModuleLoader__.load({
                 if (lastActivationKey === activationKey) lastActivationKey = ''
                 throw error
               })
+            if (!respecting) return activation
+            var shared = activation.finally(() => {
+              if (pendingActivations.get(activationKey) === shared) pendingActivations.delete(activationKey)
+            })
+            pendingActivations.set(activationKey, shared)
+            return shared
           }
           var synchronizeMainSelection = (mainModel, mainProvider) => {
             desiredMainModel = mainModel
             desiredMainProvider = mainProvider
             desiredSelectionEnabled = true
             lastActivationKey = ''
+            ownSelectionKeys.clear()
             return activateDesiredSelection()
           }
           var Section = ModelManagerSection(react, synchronizeMainSelection, synchronizeModelCatalog)
