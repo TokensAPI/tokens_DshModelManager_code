@@ -8,6 +8,7 @@ English release notes. The same entries in Chinese are in `CHANGELOG.md`.
 - Safety net: if such a model answers that it does not support images, the plugin has the vision model read the picture and sends the request once more, so the error never reaches you; after that, that model's images go through the vision model straight away (until the app restarts).
 - `auto` appears in the model menu and can be selected. It uses the context and output limits TokensAPI publishes, and 256K context / 32K output when none are published. Switching between `auto` and other models in a conversation keeps the context bar on the current model's own size, and opening such a conversation does not freeze.
 - Picking a model in the composer no longer records an image handling mode for an undeclared model; only a choice made on the settings page is recorded.
+- On the first start after the update, the "vision model reads images first" handling that earlier versions recorded on their own for undeclared models (such as glm-5.3) is cleared once, so those models read images themselves. The old records cannot tell a choice made on the settings page from an automatic one, so all of them are cleared; if a model really needs the vision model, choose it again on the settings page after updating and it stays.
 
 ## 0.2.35 - 2026-12-14
 

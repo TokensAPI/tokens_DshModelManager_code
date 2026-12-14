@@ -394,6 +394,8 @@ function managerRuntime(ctx) {
       mainModel: TOKENSAPI.mainModel,
       protocolByModel: {},
       visionModeByModel: {},
+      // Revision of the stored settings (see migrateManagerSettings).
+      settingsVersion: MANAGER_SETTINGS_VERSION,
       tokensMainProvider: TOKENSAPI.agentProviderId,
       mainProvider: TOKENSAPI.agentProviderId,
       activeChannel: 'tokensapi',
@@ -461,7 +463,16 @@ const MANAGER_SETTING_KEYS = [
   'fallbackBaseURL',
   'fallbackModel',
   'activeChannel',
+  'settingsVersion',
 ]
+
+/**
+ * The settings revision this build writes (see migrateManagerSettings).
+ *
+ * 1 (T0141, 2026-12-14): per-model 'bridge' records written before undeclared
+ * models defaulted to native images are dropped once.
+ */
+const MANAGER_SETTINGS_VERSION = 1
 
 /**
  * The Host's schemastery when it can declare volatile Config fields, else null.
@@ -506,6 +517,7 @@ export function createManagerConfig(z) {
     fallbackBaseURL: z.string().volatile(),
     fallbackModel: z.string().volatile(),
     activeChannel: z.string().volatile(),
+    settingsVersion: z.number().volatile(),
     // Edited in the profile's entry config, never by the settings page: gpt-*
     // models stay out of every list until this is set to true.
     allowGptModels: z.boolean().default(false),
@@ -544,7 +556,40 @@ function managerSettingsSnapshot(runtime) {
     fallbackBaseURL: runtime.fallbackBaseURL,
     fallbackModel: runtime.fallbackModel,
     activeChannel: runtime.activeChannel,
+    settingsVersion: runtime.settingsVersion,
   }
+}
+
+/**
+ * Bring restored settings up to MANAGER_SETTINGS_VERSION, once.
+ *
+ * Before T0141 an undeclared model was read as text-only, and picking one in
+ * the composer recorded `visionModeByModel[model] = 'bridge'` by itself. The
+ * settings page also lets a user choose bridge, and the saved data cannot tell
+ * the two apart, so revision 1 drops every 'bridge' record once. Nothing else
+ * depends on them: reconcileVisionModeByModel already drops records for models
+ * that declare their input, so a declared text-only model keeps the bridge
+ * from its own declaration, and an undeclared model that refuses an image is
+ * bridged by withImageRejectionFallback. Every later save carries the new
+ * revision, so a bridge the user chooses afterwards is never dropped.
+ *
+ * @param runtime - manager runtime, already restored from `saved`.
+ * @param saved - the stored settings.
+ * @returns whether stored settings are older than this build.
+ */
+function migrateManagerSettings(runtime, saved) {
+  const stored = Number.isSafeInteger(saved?.settingsVersion) && saved.settingsVersion > 0 ? saved.settingsVersion : 0
+  runtime.settingsVersion = Math.max(stored, MANAGER_SETTINGS_VERSION)
+  if (stored >= MANAGER_SETTINGS_VERSION) return { outdated: false, cleared: [] }
+  const cleared = Object.keys(runtime.visionModeByModel).filter(
+    (model) => runtime.visionModeByModel[model] === 'bridge',
+  )
+  if (cleared.length > 0) {
+    const modes = { ...runtime.visionModeByModel }
+    for (const model of cleared) delete modes[model]
+    runtime.visionModeByModel = modes
+  }
+  return { outdated: true, cleared }
 }
 
 /**
@@ -906,6 +951,7 @@ export function apply(ctx, config = {}) {
           }
         }
         restoreManagerSettings(runtime, saved)
+        const migration = migrateManagerSettings(runtime, saved)
         // The Host's persisted default stays authoritative for the main model.
         runtime.mainModel = hostDefaultTokensModel(scope.settings) || runtime.mainModel || TOKENSAPI.mainModel
         runtime.persistedMain = mainRouteSnapshot(runtime)
@@ -930,6 +976,10 @@ export function apply(ctx, config = {}) {
             if (migratedFrom) {
               await runtime.settings.update(TOKENSAPI.settingsNamespace, managerSettingsSnapshot(runtime))
               console.error(`[tokens-model-manager] restored earlier settings from ${migratedFrom}`)
+            } else if (migration.cleared.length > 0) {
+              // The snapshot carries the new revision, so this runs once.
+              await runtime.settings.update(TOKENSAPI.settingsNamespace, managerSettingsSnapshot(runtime))
+              console.error(`[tokens-model-manager] cleared recorded image bridge for ${migration.cleared.join(', ')}`)
             }
             const models =
               runtime.models.length > 0 ? runtime.models : [{ id: runtime.mainModel, name: runtime.mainModel }]
@@ -982,8 +1032,17 @@ export function apply(ctx, config = {}) {
         runtime.settings = scope.settings
         const saved = scope.settings.get(TOKENSAPI.settingsNamespace) ?? {}
         restoreManagerSettings(runtime, saved)
+        const migration = migrateManagerSettings(runtime, saved)
         Promise.resolve()
           .then(async () => {
+            // Saves here merge partial patches, so the revision is written even
+            // when nothing was cleared: a later bridge choice must outlive it.
+            if (migration.outdated) {
+              await runtime.settings.update(TOKENSAPI.settingsNamespace, {
+                visionModeByModel: { ...runtime.visionModeByModel },
+                settingsVersion: runtime.settingsVersion,
+              })
+            }
             // Keep the parked TokensAPI route current even while the fallback
             // route is active, so switching back never resurrects defaults.
             await synchronizeMainModel(ctx, runtime.mainModel, [{ id: runtime.mainModel, name: runtime.mainModel }])

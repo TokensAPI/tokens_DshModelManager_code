@@ -1839,6 +1839,7 @@ describe('manager settings persistence on DSH 0.2', () => {
                 'fallbackModel',
                 'mainModel',
                 'protocolByModel',
+                'settingsVersion',
                 'visionModeByModel',
                 'visionModel',
             ].sort(),
@@ -1865,6 +1866,79 @@ describe('manager settings persistence on DSH 0.2', () => {
                 DEEPSEEK_OFFICIAL.upstreamProviderId
             ],
         ).toMatchObject({ baseURL: 'https://backup.example/v1' });
+    });
+
+    it('clears the image bridge earlier versions recorded, once (T0141)', async () => {
+        // What a profile saved before T0141 holds: no settings revision, and a
+        // bridge recorded for undeclared models picked in the composer.
+        const run = dsh02Profile({
+            [TOKENSAPI.settingsNamespace]: {
+                baseURL: 'https://gateway.example/v1',
+                visionModeByModel: {
+                    [FUTURE_MODEL_ID]: 'bridge',
+                    'glm-5.3': 'bridge',
+                    'kimi-k3': 'native',
+                },
+            },
+        });
+        const first = run.start();
+        await settle();
+        // Cleared and written back once, with every other setting kept.
+        expect(run.replaced).toHaveLength(1);
+        expect(run.profile.get(TOKENSAPI.settingsNamespace)).toMatchObject({
+            baseURL: 'https://gateway.example/v1',
+            visionModeByModel: { 'kimi-k3': 'native' },
+            settingsVersion: 1,
+        });
+        await expect(
+            __modelManager.resolveManagedMainRoute(first, FUTURE_MODEL_ID),
+        ).resolves.toMatchObject({ visionMode: 'native', input: ['text', 'image'] });
+
+        // A second start finds the new revision and writes nothing.
+        run.start();
+        await settle();
+        expect(run.replaced).toHaveLength(1);
+
+        // A bridge the user chooses afterwards survives every later start.
+        const response = managedResponseWithFuture();
+        const chosen = run.start();
+        await settle();
+        await __modelManager.setManagedCredential(chosen, 'tk-persist', response);
+        await __modelManager.setManagedModels(
+            chosen,
+            { mainModel: FUTURE_MODEL_ID, visionModel: 'qwen3.6-35b-a3b', visionMode: 'bridge' },
+            response,
+        );
+        await settle();
+        expect(run.profile.get(TOKENSAPI.settingsNamespace)).toMatchObject({
+            visionModeByModel: { [FUTURE_MODEL_ID]: 'bridge' },
+            settingsVersion: 1,
+        });
+        const writes = run.replaced.length;
+        const later = run.start();
+        await settle();
+        expect(run.replaced).toHaveLength(writes);
+        await expect(
+            __modelManager.resolveManagedMainRoute(later, FUTURE_MODEL_ID),
+        ).resolves.toMatchObject({ visionMode: 'bridge', input: ['text'] });
+    });
+
+    it('keeps the bridge for a model that declares text-only input after the cleanup', async () => {
+        const run = dsh02Profile({
+            [TOKENSAPI.settingsNamespace]: { visionModeByModel: { [FUTURE_MODEL_ID]: 'bridge' } },
+        });
+        const ctx = run.start();
+        await settle();
+        expect(run.profile.get(TOKENSAPI.settingsNamespace)?.visionModeByModel).toEqual({});
+        // The catalogue declares text only: the bridge comes from that.
+        await __modelManager.modelManagerStatus(ctx, managedResponseWithFuture(['text']));
+        await expect(
+            __modelManager.resolveManagedMainRoute(ctx, FUTURE_MODEL_ID),
+        ).resolves.toMatchObject({
+            provider: TOKENSAPI.agentProviderId,
+            visionMode: 'bridge',
+            input: ['text'],
+        });
     });
 
     it('brings earlier settings over once, and never over newer ones', async () => {
@@ -2231,9 +2305,11 @@ describe('TokensAPI model discovery and selection', () => {
         expect(values.get(TOKENSAPI.settingsNamespace)).toMatchObject({
             visionModeByModel: {},
         });
+        // The one-time T0141 cleanup drops the recorded bridge before the
+        // catalogue is read, and records the settings revision with it.
         expect(updates).toContainEqual({
             namespace: TOKENSAPI.settingsNamespace,
-            patch: { visionModeByModel: {} },
+            patch: { visionModeByModel: {}, settingsVersion: 1 },
         });
         await expect(__modelManager.resolveManagedMainRoute(ctx, 'kimi-k3')).resolves.toMatchObject(
             { visionMode: 'native', input: ['text', 'image'] },
@@ -5462,5 +5538,34 @@ describe('undeclared models default to native images (T0141)', () => {
         expect(run.values.get(TOKENSAPI.settingsNamespace)).toMatchObject({
             visionModeByModel: { auto: 'bridge' },
         });
+    });
+
+    it('clears a pre-T0141 bridge record once and keeps one recorded after it (namespace settings)', async () => {
+        // Saved before the revision existed: the bridge goes, the rest stays.
+        const old = started({ visionModeByModel: { auto: 'bridge', 'glm-5.3': 'bridge' } });
+        await __modelManager.modelManagerStatus(old.ctx, response);
+        expect(old.values.get(TOKENSAPI.settingsNamespace)).toMatchObject({
+            mainModel: 'deepseek-v4.1-flash',
+            visionModeByModel: {},
+            settingsVersion: 1,
+        });
+        await expect(
+            __modelManager.resolveManagedMainRoute(old.ctx, 'auto'),
+        ).resolves.toMatchObject({ visionMode: 'native', input: ['text', 'image'] });
+
+        // Namespace saves merge patches, so the revision is written even when
+        // nothing was cleared; a bridge chosen later is then never dropped.
+        const fresh = started();
+        await __modelManager.modelManagerStatus(fresh.ctx, response);
+        expect(fresh.values.get(TOKENSAPI.settingsNamespace)).toMatchObject({ settingsVersion: 1 });
+        const chosen = started({ visionModeByModel: { auto: 'bridge' }, settingsVersion: 1 });
+        await __modelManager.modelManagerStatus(chosen.ctx, response);
+        expect(chosen.values.get(TOKENSAPI.settingsNamespace)).toMatchObject({
+            visionModeByModel: { auto: 'bridge' },
+            settingsVersion: 1,
+        });
+        await expect(
+            __modelManager.resolveManagedMainRoute(chosen.ctx, 'auto'),
+        ).resolves.toMatchObject({ visionMode: 'bridge', input: ['text'] });
     });
 });
