@@ -450,7 +450,9 @@ describe('Desktop model-manager settings section', () => {
         expect(SOURCE).toContain('mainModel: mainModel');
         expect(SOURCE).toContain('api: protocol');
         expect(SOURCE).toContain('visionModel: visionModel');
-        expect(SOURCE).toContain('visionMode: draftVisionMode');
+        expect(SOURCE).toContain(
+            "visionMode: selectedVisionSource === 'default' ? visionHandling : draftVisionMode",
+        );
         expect(SOURCE).toContain("var basePair = react.useState('')");
         expect(SOURCE).toContain("var protocolPair = react.useState('')");
         expect(SOURCE).toContain("role: 'radiogroup'");
@@ -1287,179 +1289,215 @@ describe('Desktop model-manager settings section', () => {
         expect(restored.state.current).toEqual({ provider: 'tokensapi', model: 'kimi-k3' });
     });
 
-    it('settles a Session with its own model once, however often the Session list notifies (T0137)', async () => {
-        let loaded:
-            | {
-                  factory: (require: () => unknown) => {
-                      __manager: { registerManagerSection: (ctx: Record<string, unknown>) => void };
-                  };
-              }
-            | undefined;
-        const run = new Function('window', 'document', 'fetch', 'Event', SOURCE);
-        run(
-            { __ModuleLoader__: { load: (definition: typeof loaded) => (loaded = definition) } },
-            {},
-            async () => ({
-                ok: true,
-                json: async () => ({
-                    provider: 'TokensAPI',
-                    authenticated: true,
-                    mainModel: 'deepseek-v4.1-flash',
-                    mainProvider: 'modlens-tokensapi',
-                    models: [
-                        {
-                            id: 'deepseek-v4.1-flash',
-                            name: 'deepseek-v4.1-flash',
-                            protocols: ['openai'],
-                            visionMode: 'native',
-                        },
-                        {
-                            id: 'qwen3.8-flash-next',
-                            name: 'qwen3.8-flash-next',
-                            protocols: ['openai'],
-                            visionMode: 'bridge',
-                        },
-                    ],
-                }),
-            }),
-            class {},
-        );
-        if (!loaded) throw new Error('client module was not registered');
-
-        const rawGroups = [
-            {
-                id: 'modlens-tokensapi',
-                name: 'TokensAPI (modlens vision)',
-                models: [
-                    { id: 'deepseek-v4.1-flash', name: 'deepseek-v4.1-flash' },
-                    { id: 'qwen3.8-flash-next', name: 'qwen3.8-flash-next' },
-                ],
-            },
-        ];
-        type Selection = { provider: string; model: string };
-        // DSH 0.2 shows the catalogue default as `current` before a Session chooses.
-        const hostDefault: Selection = { provider: 'deepseek-official', model: 'deepseek-flash' };
-        const managed: Selection = { provider: 'modlens-tokensapi', model: 'deepseek-v4.1-flash' };
-        const qwen: Selection = { provider: 'modlens-tokensapi', model: 'qwen3.8-flash-next' };
-        // The Host's Session list re-derives when a Session's durable model
-        // projection or its directory is read, and tells its subscribers on the
-        // next microtask. The cap stops the fake, not the plugin, so a plugin
-        // that answers every notice with another read fails here instead of
-        // hanging the run.
-        const listListeners = new Set<() => void>();
-        let notices = 0;
-        const NOTICE_CAP = 400;
-        const notifyList = () => {
-            if (notices >= NOTICE_CAP) return;
-            notices += 1;
-            queueMicrotask(() => {
-                for (const listener of [...listListeners]) listener();
-            });
-        };
-        let projectionReads = 0;
-        const selected: Array<{ sessionId: string; selection: Selection }> = [];
-        const createDirectory = (sessionId: string, next: Selection | null) => {
-            const state = {
-                current: next ?? hostDefault,
-                groups: rawGroups.map((group) => ({ ...group, models: [...group.models] })),
-                failures: [] as unknown[],
-            };
-            const listeners = new Set<() => void>();
-            return {
-                sessionId,
-                state,
-                projected: {
-                    getSnapshot: () => {
-                        projectionReads += 1;
-                        notifyList();
-                        return { lastUsed: next, next };
-                    },
-                    subscribe: () => () => undefined,
-                },
-                store: {
-                    getSnapshot: () => state,
-                    subscribe: (listener: () => void) => {
-                        listeners.add(listener);
-                        return () => listeners.delete(listener);
-                    },
-                    update: (mutator: (draft: typeof state) => void) => {
-                        mutator(state);
-                        for (const listener of [...listeners]) listener();
+    // T0141 adds the router model `auto`: undeclared, so it reads images on the
+    // direct tokensapi route while the default model sits on the bridge route.
+    for (const own of [
+        { label: 'qwen3.8-flash-next', provider: 'modlens-tokensapi', model: 'qwen3.8-flash-next' },
+        { label: 'auto (T0141)', provider: 'tokensapi', model: 'auto' },
+    ])
+        it(`settles a Session with its own model once, however often the Session list notifies (T0137): ${own.label}`, async () => {
+            let loaded:
+                | {
+                      factory: (require: () => unknown) => {
+                          __manager: {
+                              registerManagerSection: (ctx: Record<string, unknown>) => void;
+                          };
+                      };
+                  }
+                | undefined;
+            const run = new Function('window', 'document', 'fetch', 'Event', SOURCE);
+            run(
+                {
+                    __ModuleLoader__: {
+                        load: (definition: typeof loaded) => (loaded = definition),
                     },
                 },
-                load: async () => ({ groups: rawGroups, failures: [] }),
-                select: async (selection: Selection) => {
-                    selected.push({ sessionId, selection });
-                    state.current = selection;
-                    next = selection;
-                },
-            };
-        };
-        const directories = new Map([
-            ['session-qwen', createDirectory('session-qwen', qwen)],
-            ['session-blank', createDirectory('session-blank', null)],
-        ]);
-        class Resolver {
-            live = { directories: { values: new Set<ReturnType<typeof createDirectory>>() } };
-            directoryFor(sessionId: string) {
-                const directory = directories.get(sessionId);
-                if (!directory) throw new Error(`unknown Session ${sessionId}`);
-                this.live.directories.values.add(directory);
-                notifyList();
-                return directory;
-            }
-        }
-        const resolver = new Resolver();
-        const settle = async () => {
-            for (let index = 0; index < 200; index++) await Promise.resolve();
-        };
-
-        loaded
-            .factory(() => ({}))
-            .__manager.registerManagerSection({
-                inject: (_services: string[], callback: (scope: Record<string, unknown>) => void) =>
-                    callback({
-                        sessions: {
-                            list: {
-                                getSnapshot: () => ({ ids: [...directories.keys()], byId: {} }),
-                                subscribe: (listener: () => void) => {
-                                    listListeners.add(listener);
-                                    return () => listListeners.delete(listener);
-                                },
+                {},
+                async () => ({
+                    ok: true,
+                    json: async () => ({
+                        provider: 'TokensAPI',
+                        authenticated: true,
+                        mainModel: 'deepseek-v4.1-flash',
+                        mainProvider: 'modlens-tokensapi',
+                        models: [
+                            {
+                                id: 'deepseek-v4.1-flash',
+                                name: 'deepseek-v4.1-flash',
+                                protocols: ['openai'],
+                                visionMode: 'native',
                             },
-                            subagentAddress: () => undefined,
-                        },
-                        modelDirectories: resolver,
-                        slots: { inject: () => undefined },
+                            {
+                                id: 'qwen3.8-flash-next',
+                                name: 'qwen3.8-flash-next',
+                                protocols: ['openai'],
+                                visionMode: 'bridge',
+                            },
+                            {
+                                id: 'auto',
+                                name: 'auto',
+                                protocols: ['openai'],
+                                visionMode: 'native',
+                                visionCapabilitySource: 'default',
+                            },
+                        ],
                     }),
-            });
-        await settle();
+                }),
+                class {},
+            );
+            if (!loaded) throw new Error('client module was not registered');
 
-        // Open the conversation that switched to qwen after its first answer.
-        const opened = resolver.directoryFor('session-qwen');
-        await settle();
-        const readsAfterOpen = projectionReads;
-        // More list changes (the trajectory page, a new message) come in.
-        for (let index = 0; index < 5; index++) notifyList();
-        await settle();
+            const rawGroups = [
+                {
+                    id: 'modlens-tokensapi',
+                    name: 'TokensAPI (modlens vision)',
+                    models: [
+                        { id: 'deepseek-v4.1-flash', name: 'deepseek-v4.1-flash' },
+                        { id: 'qwen3.8-flash-next', name: 'qwen3.8-flash-next' },
+                    ],
+                },
+                {
+                    id: 'tokensapi',
+                    name: 'TokensAPI',
+                    models: [
+                        { id: 'deepseek-v4.1-flash', name: 'deepseek-v4.1-flash' },
+                        { id: 'auto', name: 'auto' },
+                    ],
+                },
+            ];
+            type Selection = { provider: string; model: string };
+            // DSH 0.2 shows the catalogue default as `current` before a Session chooses.
+            const hostDefault: Selection = {
+                provider: 'deepseek-official',
+                model: 'deepseek-flash',
+            };
+            const managed: Selection = {
+                provider: 'modlens-tokensapi',
+                model: 'deepseek-v4.1-flash',
+            };
+            const qwen: Selection = { provider: own.provider, model: own.model };
+            // The Host's Session list re-derives when a Session's durable model
+            // projection or its directory is read, and tells its subscribers on the
+            // next microtask. The cap stops the fake, not the plugin, so a plugin
+            // that answers every notice with another read fails here instead of
+            // hanging the run.
+            const listListeners = new Set<() => void>();
+            let notices = 0;
+            const NOTICE_CAP = 400;
+            const notifyList = () => {
+                if (notices >= NOTICE_CAP) return;
+                notices += 1;
+                queueMicrotask(() => {
+                    for (const listener of [...listListeners]) listener();
+                });
+            };
+            let projectionReads = 0;
+            const selected: Array<{ sessionId: string; selection: Selection }> = [];
+            const createDirectory = (sessionId: string, next: Selection | null) => {
+                const state = {
+                    current: next ?? hostDefault,
+                    groups: rawGroups.map((group) => ({ ...group, models: [...group.models] })),
+                    failures: [] as unknown[],
+                };
+                const listeners = new Set<() => void>();
+                return {
+                    sessionId,
+                    state,
+                    projected: {
+                        getSnapshot: () => {
+                            projectionReads += 1;
+                            notifyList();
+                            return { lastUsed: next, next };
+                        },
+                        subscribe: () => () => undefined,
+                    },
+                    store: {
+                        getSnapshot: () => state,
+                        subscribe: (listener: () => void) => {
+                            listeners.add(listener);
+                            return () => listeners.delete(listener);
+                        },
+                        update: (mutator: (draft: typeof state) => void) => {
+                            mutator(state);
+                            for (const listener of [...listeners]) listener();
+                        },
+                    },
+                    load: async () => ({ groups: rawGroups, failures: [] }),
+                    select: async (selection: Selection) => {
+                        selected.push({ sessionId, selection });
+                        state.current = selection;
+                        next = selection;
+                    },
+                };
+            };
+            const directories = new Map([
+                ['session-qwen', createDirectory('session-qwen', qwen)],
+                ['session-blank', createDirectory('session-blank', null)],
+            ]);
+            class Resolver {
+                live = { directories: { values: new Set<ReturnType<typeof createDirectory>>() } };
+                directoryFor(sessionId: string) {
+                    const directory = directories.get(sessionId);
+                    if (!directory) throw new Error(`unknown Session ${sessionId}`);
+                    this.live.directories.values.add(directory);
+                    notifyList();
+                    return directory;
+                }
+            }
+            const resolver = new Resolver();
+            const settle = async () => {
+                for (let index = 0; index < 200; index++) await Promise.resolve();
+            };
 
-        expect(notices).toBeLessThan(NOTICE_CAP);
-        // Judged once: later list notices do not read the Session's choice again.
-        expect(projectionReads).toBe(readsAfterOpen);
-        // The Session keeps its own model, and nothing was selected for it.
-        // The composer shows the managed routes as one TokensAPI group.
-        expect(opened.state.current.model).toBe(qwen.model);
-        expect(selected.filter((entry) => entry.sessionId === 'session-qwen')).toEqual([]);
+            loaded
+                .factory(() => ({}))
+                .__manager.registerManagerSection({
+                    inject: (
+                        _services: string[],
+                        callback: (scope: Record<string, unknown>) => void,
+                    ) =>
+                        callback({
+                            sessions: {
+                                list: {
+                                    getSnapshot: () => ({ ids: [...directories.keys()], byId: {} }),
+                                    subscribe: (listener: () => void) => {
+                                        listListeners.add(listener);
+                                        return () => listListeners.delete(listener);
+                                    },
+                                },
+                                subagentAddress: () => undefined,
+                            },
+                            modelDirectories: resolver,
+                            slots: { inject: () => undefined },
+                        }),
+                });
+            await settle();
 
-        // A Session without a choice still gets the saved model.
-        const blank = resolver.directoryFor('session-blank');
-        await settle();
-        expect(blank.state.current.model).toBe(managed.model);
-        expect(selected.filter((entry) => entry.sessionId === 'session-blank')).toEqual([
-            { sessionId: 'session-blank', selection: managed },
-        ]);
-        expect(notices).toBeLessThan(NOTICE_CAP);
-    });
+            // Open the conversation that switched to qwen after its first answer.
+            const opened = resolver.directoryFor('session-qwen');
+            await settle();
+            const readsAfterOpen = projectionReads;
+            // More list changes (the trajectory page, a new message) come in.
+            for (let index = 0; index < 5; index++) notifyList();
+            await settle();
+
+            expect(notices).toBeLessThan(NOTICE_CAP);
+            // Judged once: later list notices do not read the Session's choice again.
+            expect(projectionReads).toBe(readsAfterOpen);
+            // The Session keeps its own model, and nothing was selected for it.
+            // The composer shows the managed routes as one TokensAPI group.
+            expect(opened.state.current.model).toBe(qwen.model);
+            expect(selected.filter((entry) => entry.sessionId === 'session-qwen')).toEqual([]);
+
+            // A Session without a choice still gets the saved model.
+            const blank = resolver.directoryFor('session-blank');
+            await settle();
+            expect(blank.state.current.model).toBe(managed.model);
+            expect(selected.filter((entry) => entry.sessionId === 'session-blank')).toEqual([
+                { sessionId: 'session-blank', selection: managed },
+            ]);
+            expect(notices).toBeLessThan(NOTICE_CAP);
+        });
 
     it('releases the resolver hook on disposal even without a Session-list subscription', async () => {
         let loaded:

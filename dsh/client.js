@@ -1612,10 +1612,14 @@ window.__ModuleLoader__.load({
         var routeControl = routeControlState(state?.channel, officialPanel)
         var selectedVisionSource = selectedModelVisionSource(state, mainModel)
         var automaticVisionMode = selectedModelVisionMode(state, mainModel)
-        var draftVisionMode =
-          selectedVisionSource === 'unknown' || selectedVisionSource === 'override'
-            ? visionHandling || automaticVisionMode
-            : automaticVisionMode
+        // 'default': the model declares nothing and images go to it directly
+        // (T0141). The user may still pick a mode; until then none is sent,
+        // so the model keeps the inferred default and its image fallback.
+        var visionChoosable =
+          selectedVisionSource === 'unknown' ||
+          selectedVisionSource === 'override' ||
+          selectedVisionSource === 'default'
+        var draftVisionMode = visionChoosable ? visionHandling || automaticVisionMode : automaticVisionMode
         var routeDescription = modelRouteDescription(t, draftVisionMode, mainModel, visionModel)
         var savedVisionHandling =
           selectedModelVisionSource(state, state?.mainModel) === 'override'
@@ -1806,7 +1810,7 @@ window.__ModuleLoader__.load({
               mainModel: mainModel,
               api: protocol,
               visionModel: visionModel,
-              visionMode: draftVisionMode,
+              visionMode: selectedVisionSource === 'default' ? visionHandling : draftVisionMode,
             }),
           })
             .then((response) =>
@@ -2444,7 +2448,7 @@ window.__ModuleLoader__.load({
         }
 
         var visionHandlingRow = () => {
-          if (selectedVisionSource !== 'unknown' && selectedVisionSource !== 'override') return null
+          if (!visionChoosable) return null
           var options = [
             { id: 'native', label: t.nativeImageChoice },
             { id: 'bridge', label: t.bridgeImageChoice },

@@ -2615,17 +2615,33 @@ describe('TokensAPI model discovery and selection', () => {
         });
     });
 
-    it('routes an undeclared model through the vision bridge by default', async () => {
-        // Selecting a model must never fail for want of a capability the API did
-        // not declare: the bridge keeps the main model text-only and sends
-        // images to the vision model, which works whatever it really supports.
+    it('sends images to an undeclared model directly by default (T0141)', async () => {
+        // User decision 2026-12-14: almost every model reads images now, so a
+        // model that declares nothing gets the picture itself; a refusal is
+        // covered by the bridge fallback (see the IMG-FB cases).
         await expect(
             __modelManager.resolveManagedMainRoute({}, 'unclassified-text-model'),
         ).resolves.toMatchObject({
-            provider: TOKENSAPI.agentProviderId,
-            visionMode: 'bridge',
-            input: ['text'],
+            provider: TOKENSAPI.providerId,
+            visionMode: 'native',
+            input: ['text', 'image'],
         });
+        expect(
+            __modelManager.managedModelRouteCapability({ id: 'unclassified-text-model' }),
+        ).toEqual({ input: ['text', 'image'], visionMode: 'native', source: 'default' });
+        // A declared text-only model and a verified text-only family keep the bridge.
+        expect(
+            __modelManager.managedModelRouteCapability({ id: 'auto', inputModalities: ['text'] }),
+        ).toEqual({ input: ['text'], visionMode: 'bridge', source: 'provider' });
+        expect(__modelManager.managedModelRouteCapability({ id: 'deepseek-v4-flash' })).toEqual({
+            input: ['text'],
+            visionMode: 'bridge',
+            source: 'builtin',
+        });
+        // A recorded choice still wins over the default.
+        expect(
+            __modelManager.managedModelRouteCapability({ id: 'unclassified-text-model' }, 'bridge'),
+        ).toEqual({ input: ['text'], visionMode: 'bridge', source: 'override' });
 
         // The raw capability still reports the undeclared state, so the settings
         // page can show it and offer native handling.
@@ -2658,26 +2674,27 @@ describe('TokensAPI model discovery and selection', () => {
         });
     });
 
-    it('defaults a future model to the bridge and still honours an explicit choice', async () => {
+    it('defaults a future model to native images and still honours an explicit choice', async () => {
         const harness = credentialHarness();
         const response = managedResponseWithFuture();
         await __modelManager.setManagedCredential(harness.ctx, 'tk-future-route', response);
 
-        // No explicit choice: the model is usable immediately, through the bridge.
+        // No explicit choice (the settings page sends '' for an untouched
+        // inferred mode): the model gets images directly and nothing is recorded.
         const defaulted = await __modelManager.setManagedModels(
             harness.ctx,
-            { mainModel: FUTURE_MODEL_ID, visionModel: TOKENSAPI.visionModel },
+            { mainModel: FUTURE_MODEL_ID, visionModel: TOKENSAPI.visionModel, visionMode: '' },
             response,
         );
         expect(
             defaulted.models.find((model: { id: string }) => model.id === FUTURE_MODEL_ID),
-        ).toMatchObject({ visionMode: 'bridge' });
+        ).toMatchObject({ visionMode: 'native', visionCapabilitySource: 'default' });
         await expect(
             __modelManager.resolveManagedMainRoute(harness.ctx, FUTURE_MODEL_ID),
         ).resolves.toMatchObject({
-            provider: TOKENSAPI.agentProviderId,
-            visionMode: 'bridge',
-            input: ['text'],
+            provider: TOKENSAPI.providerId,
+            visionMode: 'native',
+            input: ['text', 'image'],
         });
 
         const native = await __modelManager.setManagedModels(
@@ -2727,7 +2744,7 @@ describe('TokensAPI model discovery and selection', () => {
         });
     });
 
-    it('persists a future-model decision, restores it, and lists unconfirmed models as text-only', async () => {
+    it('persists a future-model decision, restores it, and lists unconfirmed models as image-capable', async () => {
         const values = new Map<string, Record<string, unknown>>();
         const updates: Array<{ namespace: string; patch: Record<string, unknown> }> = [];
         const settings = {
@@ -2763,17 +2780,29 @@ describe('TokensAPI model discovery and selection', () => {
             .find((entry) => entry.namespace === TOKENSAPI.llmSettingsNamespace)?.patch;
         // The route advertises every managed model, so the composer lists exactly
         // what the settings page lists. A model with no declared image capability
-        // is registered text-only; selecting it is refused with a message asking
-        // for an image handling mode rather than silently disappearing.
+        // is registered image-capable (T0141), so the composer lets images through.
         expect(beforeConfirmation).toMatchObject({
             providers: {
                 [TOKENSAPI.providerId]: {
                     models: expect.arrayContaining([
-                        expect.objectContaining({ id: FUTURE_MODEL_ID, input: ['text'] }),
+                        expect.objectContaining({ id: FUTURE_MODEL_ID, input: ['text', 'image'] }),
                     ]),
                 },
             },
         });
+
+        // A composer pick records no image mode: the model stays on the default.
+        await __modelManager.selectMainModel(
+            ctx,
+            { provider: TOKENSAPI.providerId, model: FUTURE_MODEL_ID },
+            response,
+        );
+        expect(
+            (values.get(TOKENSAPI.settingsNamespace)?.visionModeByModel ?? {}) as Record<
+                string,
+                string
+            >,
+        ).not.toHaveProperty(FUTURE_MODEL_ID);
 
         await __modelManager.setManagedModels(
             ctx,
@@ -5012,5 +5041,426 @@ describe('TokensAPI output limit (DSH 0.2.3)', () => {
         expect(patch).toMatch(
             new RegExp(`^\\s+defaultContextWindow: ${TOKENSAPI_DEFAULT_CONTEXT_WINDOW}$`, 'm'),
         );
+    });
+});
+
+describe('undeclared models default to native images (T0141)', () => {
+    // The dev catalogue shape of the router model, verbatim: no context_length,
+    // no input_modalities, owned_by 'custom'.
+    const AUTO = {
+        id: 'auto',
+        object: 'model',
+        owned_by: 'custom',
+        supported_endpoint_types: [
+            'openai',
+            'openai-response',
+            'openai-response-compact',
+            'anthropic',
+            'gemini',
+        ],
+    };
+    const CATALOGUE = [
+        {
+            id: 'deepseek-v4.1-flash',
+            context_length: 1048576,
+            supported_endpoint_types: ['openai'],
+        },
+        { id: 'qwen3.8-flash-next', supported_endpoint_types: ['openai'] },
+        AUTO,
+        // A model that says it reads text only, and one that says it reads images.
+        { id: 'plain-text-chat', input_modalities: ['text'], supported_endpoint_types: ['openai'] },
+        {
+            id: 'declared-vision-chat',
+            input_modalities: ['text', 'image'],
+            supported_endpoint_types: ['openai'],
+        },
+    ];
+    const response = async () => ({ status: 200, json: async () => ({ data: CATALOGUE }) });
+    type Chunk = Record<string, unknown>;
+    type Call = { provider: string; model: string; messages: Array<{ content: unknown[] }> };
+
+    function started(saved: Record<string, unknown> = {}) {
+        const credential = credentialHarness('tk-t0141', true);
+        const values = new Map<string, Record<string, unknown>>([
+            [
+                TOKENSAPI.settingsNamespace,
+                { mainModel: 'deepseek-v4.1-flash', visionModel: 'qwen3.8-flash-next', ...saved },
+            ],
+        ]);
+        const settings = {
+            register: (
+                namespace: string,
+                _schema: unknown,
+                options?: { base?: Record<string, unknown> },
+            ) => {
+                if (!values.has(namespace)) values.set(namespace, { ...(options?.base ?? {}) });
+                return { get: () => values.get(namespace) };
+            },
+            get: (namespace: string) => values.get(namespace),
+            update: async (namespace: string, patch: Record<string, unknown>) => {
+                values.set(namespace, { ...(values.get(namespace) ?? {}), ...patch });
+            },
+        };
+        const listeners = new Map<string, CallableFunction>();
+        // What the plugin sends again through the Host after a refusal.
+        const resent: Call[] = [];
+        const ctx: Record<string, unknown> = {
+            ...credential.ctx,
+            tools: { register: () => {} },
+            on: (event: string, listener: CallableFunction) => {
+                listeners.set(event, listener);
+            },
+            inject: (services: string[], callback: (scope: Record<string, unknown>) => void) => {
+                if (services.includes('settings')) callback({ settings });
+            },
+            attachments: {
+                readImage: async () => ({
+                    data: new Uint8Array([137, 80, 78, 71]),
+                    ref: { mediaType: 'image/png' },
+                }),
+            },
+            llm: {
+                stream: async function* (options: Call) {
+                    resent.push(options);
+                    yield* (listeners.get('llm/stream') as CallableFunction)(
+                        options,
+                        async function* () {
+                            yield { type: 'block-start', index: 0, blockType: 'text' };
+                            yield { type: 'text-delta', index: 0, text: 'bridged answer' };
+                            yield { type: 'finish', reason: { kind: 'stop' } };
+                        },
+                    );
+                },
+            },
+        };
+        apply(ctx, { settingsCard: false, pasteToPath: false });
+        const route = () =>
+            (
+                values.get(TOKENSAPI.llmSettingsNamespace) as {
+                    providers: Record<
+                        string,
+                        {
+                            defaultContextWindow?: number;
+                            defaultMaxTokens?: number;
+                            models: Array<Record<string, unknown>>;
+                        }
+                    >;
+                }
+            ).providers.tokensapi;
+        /** One model call through the plugin's `llm/stream` hook, answered by `upstream`. */
+        const call = async (model: string, upstream: () => AsyncGenerator<Chunk>) => {
+            const hook = listeners.get('llm/stream') as CallableFunction;
+            const options = {
+                provider: TOKENSAPI.providerId,
+                model,
+                messages: [
+                    {
+                        role: 'user',
+                        content: [
+                            { type: 'text', text: 'what is this' },
+                            {
+                                type: 'image',
+                                attachment: { id: `t0141-${model}`, mediaType: 'image/png' },
+                            },
+                        ],
+                    },
+                ],
+            };
+            const chunks: Chunk[] = [];
+            let error: unknown;
+            try {
+                for await (const chunk of hook(options, upstream)) chunks.push(chunk as Chunk);
+            } catch (thrown) {
+                error = thrown;
+            }
+            return { chunks, error };
+        };
+        return { ctx, values, route, call, resent };
+    }
+
+    const refusal = (message: string) =>
+        async function* (): AsyncGenerator<Chunk> {
+            yield { type: 'usage', usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 } };
+            yield {
+                type: 'finish',
+                reason: { kind: 'error', failure: { code: 'INVALID_REQUEST', message } },
+            };
+        };
+    const answered = (attempts: { count: number }) =>
+        async function* (): AsyncGenerator<Chunk> {
+            attempts.count += 1;
+            yield { type: 'block-start', index: 0, blockType: 'text' };
+            yield { type: 'text-delta', index: 0, text: 'native answer' };
+            yield { type: 'finish', reason: { kind: 'stop' } };
+        };
+    const withFakeVision = async <T>(body: () => Promise<T>) => {
+        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'modlens-t0141-cli-'));
+        const cli = path.join(dir, 'cli.js');
+        fs.writeFileSync(
+            cli,
+            `console.log(JSON.stringify({ result: { summary: 'S', ocr: { full_text: 'T0141-EVIDENCE' }, uncertainty: [] } }))`,
+        );
+        process.env.MODLENS_DSH_CLI = cli;
+        try {
+            return await body();
+        } finally {
+            delete process.env.MODLENS_DSH_CLI;
+            fs.rmSync(dir, { recursive: true, force: true });
+        }
+    };
+
+    it('lists auto with image input and the default sizes, and routes it natively', async () => {
+        const run = started();
+        const status = await __modelManager.modelManagerStatus(run.ctx, response);
+        expect(status.models).toEqual(
+            expect.arrayContaining([
+                expect.objectContaining({
+                    id: 'auto',
+                    visionMode: 'native',
+                    visionCapabilitySource: 'default',
+                }),
+                expect.objectContaining({
+                    id: 'plain-text-chat',
+                    visionMode: 'bridge',
+                    visionCapabilitySource: 'provider',
+                }),
+            ]),
+        );
+        const entry = run.route().models.find((model) => model.id === 'auto');
+        expect(entry).toMatchObject({ id: 'auto', input: ['text', 'image'] });
+        // No catalogue size: the route defaults apply (262,144 / 32,768).
+        expect(entry).not.toHaveProperty('contextWindow');
+        expect(entry).not.toHaveProperty('maxTokens');
+        expect(run.route().defaultContextWindow).toBe(TOKENSAPI_DEFAULT_CONTEXT_WINDOW);
+        expect(TOKENSAPI_DEFAULT_CONTEXT_WINDOW).toBe(262144);
+        expect(run.route().models.find((model) => model.id === 'plain-text-chat')).toMatchObject({
+            input: ['text'],
+        });
+        await expect(
+            __modelManager.selectMainModel(
+                run.ctx,
+                { provider: TOKENSAPI.providerId, model: 'auto' },
+                response,
+            ),
+        ).resolves.toMatchObject({ mainModel: 'auto' });
+        await expect(
+            __modelManager.resolveManagedMainRoute(run.ctx, 'auto'),
+        ).resolves.toMatchObject({
+            provider: TOKENSAPI.providerId,
+            visionMode: 'native',
+            input: ['text', 'image'],
+        });
+        // A composer pick records no image mode for it.
+        expect(
+            (run.values.get(TOKENSAPI.settingsNamespace)?.visionModeByModel ?? {}) as Record<
+                string,
+                string
+            >,
+        ).not.toHaveProperty('auto');
+        // A size the catalogue does publish is used as is.
+        expect(
+            __modelManager.managedConversationModels(
+                { visionModeByModel: {} },
+                [{ ...AUTO, contextWindow: 524288, maxTokens: 65536 }],
+                'openai-completions',
+            ),
+        ).toEqual([
+            expect.objectContaining({ id: 'auto', contextWindow: 524288, maxTokens: 65536 }),
+        ]);
+    });
+
+    it('keeps each model its own window while switching auto, qwen and deepseek-v4.1 back and forth', async () => {
+        const run = started();
+        await __modelManager.modelManagerStatus(run.ctx, response);
+        const windows = () =>
+            Object.fromEntries(run.route().models.map((model) => [model.id, model.contextWindow]));
+        for (const model of [
+            'auto',
+            'qwen3.8-flash-next',
+            'deepseek-v4.1-flash',
+            'auto',
+            'deepseek-v4.1-flash',
+            'qwen3.8-flash-next',
+            'auto',
+        ]) {
+            await expect(
+                __modelManager.selectMainModel(
+                    run.ctx,
+                    { provider: TOKENSAPI.providerId, model },
+                    response,
+                ),
+            ).resolves.toMatchObject({ mainModel: model });
+            expect(run.route().defaultContextWindow, `after picking ${model}`).toBe(
+                TOKENSAPI_DEFAULT_CONTEXT_WINDOW,
+            );
+            expect(windows(), `after picking ${model}`).toMatchObject({
+                'deepseek-v4.1-flash': 1048576,
+                'qwen3.8-flash-next': undefined,
+                auto: undefined,
+            });
+            // All three read images natively, so a switch never changes the route's provider.
+            await expect(
+                __modelManager.resolveManagedMainRoute(run.ctx, model),
+            ).resolves.toMatchObject({ provider: TOKENSAPI.providerId, visionMode: 'native' });
+        }
+    });
+
+    it.each([
+        'image_url is only supported by certain models',
+        'Failed to deserialize the JSON body into the target type: messages[0]: unknown variant `image_url`, expected `text`',
+        '400 This model does not support image input',
+        '当前模型不支持图片输入',
+    ])(
+        'reads the picture through the bridge when an inferred model refuses it: %s',
+        async (message) => {
+            const run = started();
+            await __modelManager.modelManagerStatus(run.ctx, response);
+            await withFakeVision(async () => {
+                const first = await run.call('auto', refusal(message));
+                expect(first.error).toBeUndefined();
+                // The caller sees only the bridged answer: no refusal, no held usage.
+                expect(first.chunks.map((chunk) => chunk.type)).toEqual([
+                    'block-start',
+                    'text-delta',
+                    'finish',
+                ]);
+                expect(first.chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } });
+                expect(run.resent).toHaveLength(1);
+                const resentContent = run.resent[0].messages[0].content as Array<{
+                    type: string;
+                    text?: string;
+                }>;
+                expect(resentContent.some((block) => block.type === 'image')).toBe(false);
+                expect(resentContent.map((block) => block.text ?? '').join('\n')).toContain(
+                    'T0141-EVIDENCE',
+                );
+                expect(run.resent[0]).toMatchObject({
+                    provider: TOKENSAPI.providerId,
+                    model: 'auto',
+                });
+
+                // Remembered: the next image request skips the refused attempt.
+                const attempts = { count: 0 };
+                const second = await run.call('auto', answered(attempts));
+                expect(attempts.count).toBe(0);
+                expect(run.resent).toHaveLength(2);
+                expect(second.chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } });
+            });
+        },
+    );
+
+    it('passes a native answer and unrelated failures through untouched', async () => {
+        const run = started();
+        await __modelManager.modelManagerStatus(run.ctx, response);
+        await withFakeVision(async () => {
+            const attempts = { count: 0 };
+            const ok = await run.call('auto', answered(attempts));
+            expect(attempts.count).toBe(1);
+            expect(ok.chunks.map((chunk) => chunk.type)).toEqual([
+                'block-start',
+                'text-delta',
+                'finish',
+            ]);
+            // A 400 that is not about images, a rate limit and an oversized image
+            // are reported as they are, and nothing is sent again.
+            for (const failure of [
+                { code: 'INVALID_REQUEST', message: '400 messages: tool_call id mismatch' },
+                {
+                    code: 'RATE_LIMIT',
+                    message: '429 image requests are not supported at this rate',
+                },
+                { code: 'INVALID_REQUEST', message: '413 image too large', offloadImages: 1 },
+            ]) {
+                const result = await run.call('auto', async function* () {
+                    yield { type: 'finish', reason: { kind: 'error', failure } };
+                });
+                expect(result.chunks).toEqual([
+                    { type: 'finish', reason: { kind: 'error', failure } },
+                ]);
+            }
+            expect(run.resent).toHaveLength(0);
+        });
+    });
+
+    it('never retries a model that declares images, a recorded choice, or a call without images', async () => {
+        // 'auto' carries a mode the user chose on the settings page.
+        const run = started({ visionModeByModel: { auto: 'native' } });
+        await __modelManager.modelManagerStatus(run.ctx, response);
+        const failure = {
+            code: 'INVALID_REQUEST',
+            message: 'image_url is only supported by certain models',
+        };
+        await withFakeVision(async () => {
+            for (const model of ['declared-vision-chat', 'deepseek-v4.1-flash', 'auto']) {
+                const result = await run.call(model, async function* () {
+                    yield { type: 'finish', reason: { kind: 'error', failure } };
+                });
+                expect(result.chunks, model).toEqual([
+                    { type: 'finish', reason: { kind: 'error', failure } },
+                ]);
+            }
+            expect(run.resent).toHaveLength(0);
+        });
+        const textOnly = started();
+        await __modelManager.modelManagerStatus(textOnly.ctx, response);
+        expect(
+            __modelManager.imageFallbackApplies(textOnly.ctx, {
+                provider: TOKENSAPI.providerId,
+                model: 'auto',
+                messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+            }),
+        ).toBe(false);
+        expect(
+            __modelManager.imageFallbackApplies(textOnly.ctx, {
+                provider: TOKENSAPI.providerId,
+                model: 'auto',
+                messages: [{ role: 'user', content: [{ type: 'image', attachment: { id: 'x' } }] }],
+            }),
+        ).toBe(true);
+        expect(__modelManager.imageRejectedFailure(failure)).toBe(true);
+        expect(
+            __modelManager.imageRejectedFailure({
+                code: 'AUTH',
+                message: '401 image not supported',
+            }),
+        ).toBe(false);
+    });
+
+    it('lets the settings page record a choice and keeps an untouched default unrecorded', async () => {
+        const run = started();
+        await __modelManager.modelManagerStatus(run.ctx, response);
+        const save = (visionMode: string) =>
+            __modelManager.setManagedModels(
+                run.ctx,
+                { mainModel: 'auto', visionModel: 'qwen3.8-flash-next', visionMode },
+                response,
+            );
+        await save('');
+        expect(
+            (run.values.get(TOKENSAPI.settingsNamespace)?.visionModeByModel ?? {}) as Record<
+                string,
+                string
+            >,
+        ).not.toHaveProperty('auto');
+        await save('bridge');
+        expect(run.values.get(TOKENSAPI.settingsNamespace)).toMatchObject({
+            visionModeByModel: { auto: 'bridge' },
+        });
+        await expect(
+            __modelManager.resolveManagedMainRoute(run.ctx, 'auto'),
+        ).resolves.toMatchObject({
+            provider: TOKENSAPI.agentProviderId,
+            visionMode: 'bridge',
+            input: ['text'],
+        });
+        // A composer pick keeps the recorded choice.
+        await __modelManager.selectMainModel(
+            run.ctx,
+            { provider: TOKENSAPI.providerId, model: 'auto' },
+            response,
+        );
+        expect(run.values.get(TOKENSAPI.settingsNamespace)).toMatchObject({
+            visionModeByModel: { auto: 'bridge' },
+        });
     });
 });

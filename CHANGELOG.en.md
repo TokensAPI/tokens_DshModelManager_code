@@ -2,6 +2,13 @@
 
 English release notes. The same entries in Chinese are in `CHANGELOG.md`.
 
+## Unreleased
+
+- A model that declares no input types (such as TokensAPI's new router model `auto`) now reads images itself by default instead of having the vision model turn them into text first. Models that declare text-only input, known text-only models, and any image handling you chose on the Models settings page keep their handling.
+- Safety net: if such a model answers that it does not support images, the plugin has the vision model read the picture and sends the request once more, so the error never reaches you; after that, that model's images go through the vision model straight away (until the app restarts).
+- `auto` appears in the model menu and can be selected. It uses the context and output limits TokensAPI publishes, and 256K context / 32K output when none are published. Switching between `auto` and other models in a conversation keeps the context bar on the current model's own size, and opening such a conversation does not freeze.
+- Picking a model in the composer no longer records an image handling mode for an undeclared model; only a choice made on the settings page is recorded.
+
 ## 0.2.35 - 2026-12-14
 
 - Fix: opening a conversation whose model differs from the default one (for example one answered by deepseek-v4.1-flash and then continued on qwen3.8-flash-next) and then its Trajectory page could freeze the window until a reload. Every change to the session list made the plugin check that conversation's model again, and the check itself changed the session list, so it never stopped. A conversation that already has its own model is now checked once and keeps that model; a conversation without a choice still gets the default model. This holds on DSH 0.2.1 and 0.2.3 alike.

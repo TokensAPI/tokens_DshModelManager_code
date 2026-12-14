@@ -24,8 +24,9 @@
 // red case says immediately whether this plugin must change or the Host broke
 // a contract.
 import assert from 'node:assert/strict';
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
 import { join, relative, resolve, sep } from 'node:path';
 import { test } from 'node:test';
 import { TOKENSAPI_DEFAULT_CONTEXT_WINDOW } from '../dsh/index.js';
@@ -1331,6 +1332,332 @@ test(
         assert.equal(await callWindow(current.provider, MAIN_MODEL), 1048576);
         t.diagnostic(
             `${current.provider}/${UNSIZED} window=${TOKENSAPI_DEFAULT_CONTEXT_WINDOW}; ${MAIN_MODEL} window=1048576`,
+        );
+    },
+);
+
+test(
+    'HOST-043 switching auto, qwen3.8-flash-next and deepseek-v4.1-flash back and forth keeps each its own window, and auto takes images',
+    options,
+    async (t) => {
+        // T0141. TokensAPI's router model `auto` publishes neither a size nor
+        // input modalities (dev catalogue entry below, verbatim). It must be
+        // selectable, read images natively, size at the route default, and a
+        // Session that moves between it and the other two must never show one
+        // model's window for another (the T0136 symptom).
+        const AUTO = {
+            id: 'auto',
+            object: 'model',
+            owned_by: 'custom',
+            supported_endpoint_types: [
+                'openai',
+                'openai-response',
+                'openai-response-compact',
+                'anthropic',
+                'gemini',
+            ],
+        };
+        const QWEN = 'qwen3.8-flash-next';
+        const entries = [
+            { id: MAIN_MODEL, context_length: 1048576, supported_endpoint_types: ['openai'] },
+            { id: QWEN, supported_endpoint_types: ['openai'] },
+            AUTO,
+        ];
+        const { host } = await startOnUserCatalog(
+            t,
+            MAIN_MODEL,
+            {},
+            (status, _selection, route) =>
+                status.modelsAvailable === true && (route === undefined || route.includes('auto')),
+            entries,
+        );
+        const { llm } = host.ctx;
+        const signal = new AbortController().signal;
+        const infoOf = (provider, model) => llm.resolveModelInfo(provider, model, signal);
+        const callWindow = async (provider, model) =>
+            (await llm.prepareCall({ provider, model }, signal)).context?.contextWindow;
+        const selection = async () =>
+            typeof host.ctx.agentDefaultModel?.currentSelection === 'function'
+                ? host.ctx.agentDefaultModel.currentSelection()
+                : host.ctx.settings.describe().find((row) => row?.ns === 'agent-default-model')
+                      ?.value;
+        const status = await hostRequest(host, '/tokens/model-manager');
+        const listed = status.body.models.find((model) => model.id === 'auto');
+        assert.ok(listed, 'the settings list must offer auto');
+        assert.equal(listed.visionMode, 'native');
+        assert.equal(listed.visionCapabilitySource, 'default');
+        if (host.line !== '0.1') {
+            const route = host.ctx.settings.describe().find((row) => row?.ns === 'llm-pi-ai')?.value
+                ?.providers?.[UPSTREAM];
+            const entry = route?.models?.find((model) => model.id === 'auto');
+            assert.deepEqual(entry?.input, ['text', 'image']);
+            assert.equal(entry?.contextWindow, undefined, 'auto has no size of its own');
+            assert.equal(route?.defaultContextWindow, TOKENSAPI_DEFAULT_CONTEXT_WINDOW);
+        }
+        await until('pi-ai to serve auto', async () => {
+            try {
+                return (await infoOf(UPSTREAM, 'auto')).context?.contextWindow !== undefined;
+            } catch {
+                return false;
+            }
+        });
+        const expected = {
+            auto: TOKENSAPI_DEFAULT_CONTEXT_WINDOW,
+            [QWEN]: TOKENSAPI_DEFAULT_CONTEXT_WINDOW,
+            [MAIN_MODEL]: 1048576,
+        };
+        const seen = [];
+        for (const model of ['auto', QWEN, MAIN_MODEL, 'auto', MAIN_MODEL, QWEN, 'auto']) {
+            const picked = await hostRequest(host, '/tokens/model-manager', {
+                method: 'POST',
+                headers: { 'content-type': 'application/json' },
+                body: JSON.stringify({ action: 'selectMainModel', provider: UPSTREAM, model }),
+            });
+            assert.equal(picked.status, 200, picked.text);
+            assert.equal(picked.body.mainModel, model);
+            await until(
+                `the Host default to follow the pick of ${model}`,
+                async () => (await selection())?.model === model,
+            );
+            const current = await selection();
+            // The context meter (prepareCall) and compaction (resolveModelInfo).
+            assert.equal(
+                await callWindow(current.provider, model),
+                expected[model],
+                `meter ${model}`,
+            );
+            const info = await infoOf(current.provider, model);
+            assert.equal(info.context?.contextWindow, expected[model], `compaction ${model}`);
+            if (model === 'auto') {
+                assert.ok(
+                    (info.inputModalities ?? info.input ?? []).includes('image'),
+                    'auto must take images',
+                );
+            }
+            if (host.line !== '0.1') {
+                const route = host.ctx.settings.describe().find((row) => row?.ns === 'llm-pi-ai')
+                    ?.value?.providers?.[UPSTREAM];
+                assert.equal(route?.defaultContextWindow, TOKENSAPI_DEFAULT_CONTEXT_WINDOW);
+            }
+            seen.push(`${current.provider}/${model}=${expected[model]}`);
+        }
+        t.diagnostic(seen.join(' > '));
+    },
+);
+
+test(
+    'HOST-044 an undeclared model that refuses an image gets it once more through the vision bridge, and the user sees only the answer',
+    options,
+    async (t) => {
+        // T0141. `auto` declares no input modalities, so its images go to it
+        // directly. When TokensAPI answers that with a 400 "image not supported"
+        // the plugin, on the Host's llm/stream waterfall, reads the image with
+        // the vision model and sends the same call again as text. Everything is
+        // the real Host (attachment store, llm service, pi-ai over real HTTP);
+        // TokensAPI is a loopback stand-in and the vision engine is a stub CLI.
+        const host = await liveHost(t);
+        const manager = host.plugin.__modelManager;
+        const chats = [];
+        const server = createServer(async (req, res) => {
+            if (req.headers.authorization !== 'Bearer synthetic-contract-key') {
+                res.writeHead(401).end();
+                return;
+            }
+            if (req.method === 'POST' && req.url === '/v1/chat/completions') {
+                const parts = [];
+                for await (const part of req) parts.push(part);
+                const body = JSON.parse(Buffer.concat(parts).toString('utf8'));
+                const text = JSON.stringify(body.messages);
+                const hasImage = text.includes('image_url');
+                chats.push({ model: body.model, hasImage, text });
+                if (hasImage) {
+                    res.writeHead(400, { 'content-type': 'application/json' });
+                    res.end(
+                        JSON.stringify({
+                            error: {
+                                message: 'image_url is only supported by certain models',
+                                type: 'invalid_request_error',
+                            },
+                        }),
+                    );
+                    return;
+                }
+                const chunk = (delta, finish) =>
+                    `data: ${JSON.stringify({
+                        id: 'host-044',
+                        object: 'chat.completion.chunk',
+                        created: 1,
+                        model: body.model,
+                        choices: [{ index: 0, delta, finish_reason: finish }],
+                        ...(finish
+                            ? { usage: { prompt_tokens: 3, completion_tokens: 1, total_tokens: 4 } }
+                            : {}),
+                    })}\n\n`;
+                res.writeHead(200, { 'content-type': 'text/event-stream' });
+                res.end(
+                    `${chunk({ role: 'assistant', content: 'bridged ok' }, null)}${chunk({}, 'stop')}data: [DONE]\n\n`,
+                );
+                return;
+            }
+            if (req.url !== '/v1/models') {
+                res.writeHead(404).end();
+                return;
+            }
+            res.writeHead(200, { 'content-type': 'application/json' });
+            res.end(
+                JSON.stringify({
+                    object: 'list',
+                    data: [
+                        {
+                            id: MAIN_MODEL,
+                            owned_by: 'custom',
+                            supported_endpoint_types: ['openai'],
+                        },
+                        {
+                            id: 'auto',
+                            object: 'model',
+                            owned_by: 'custom',
+                            supported_endpoint_types: [
+                                'openai',
+                                'openai-response',
+                                'openai-response-compact',
+                                'anthropic',
+                                'gemini',
+                            ],
+                        },
+                    ],
+                }),
+            );
+        });
+        await new Promise((listening) => server.listen(0, '127.0.0.1', listening));
+        t.after(() => new Promise((closed) => server.close(closed)));
+        const origin = `http://127.0.0.1:${server.address().port}`;
+        const official = `${host.plugin.TOKENSAPI.baseURL}/`;
+        globalThis.fetch = async (url, init) => {
+            const target = String(url instanceof Request ? url.url : url);
+            if (target.startsWith(origin)) return host.hostFetch(url, init);
+            if (!target.startsWith(official))
+                throw new Error(`no request may leave this case: ${target}`);
+            return host.hostFetch(`${origin}/v1/${target.slice(official.length)}`, init);
+        };
+        const key = 'synthetic-contract-key';
+        await host.ctx.credentials.set('TOKENSAPI_API_KEY', key);
+        await host.ctx.credentials.set(
+            'TOKENSAPI_API_KEY_VERIFIED_SHA256',
+            manager.managedCredentialFingerprint(key),
+        );
+        await until('the catalogue to list auto', async () =>
+            (await hostRequest(host, '/tokens/model-manager')).body?.models?.some(
+                (model) => model.id === 'auto',
+            ),
+        );
+        // The settings page's own save; visionMode '' is what it sends for an
+        // untouched inferred mode.
+        const saved = await hostRequest(host, '/tokens/model-manager', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({
+                baseURL: `${origin}/v1`,
+                mainModel: 'auto',
+                visionModel: MAIN_MODEL,
+                visionMode: '',
+            }),
+        });
+        assert.equal(saved.status, 200, saved.text);
+        const auto = saved.body.models.find((model) => model.id === 'auto');
+        assert.equal(auto?.visionMode, 'native');
+        assert.equal(auto?.visionCapabilitySource, 'default');
+        await until('pi-ai to serve auto from the stand-in', async () => {
+            try {
+                const route = host.ctx.settings.describe().find((row) => row?.ns === 'llm-pi-ai')
+                    ?.value?.providers?.[UPSTREAM];
+                return (
+                    route?.baseUrl?.startsWith?.(origin) === true ||
+                    route?.baseURL?.startsWith?.(origin) === true ||
+                    JSON.stringify(route ?? {}).includes(origin)
+                );
+            } catch {
+                return false;
+            }
+        });
+
+        const dir = realpathSync(mkdtempSync(join(tmpdir(), 'modlens-host-044-')));
+        const cli = join(dir, 'cli.js');
+        writeFileSync(
+            cli,
+            `console.log(JSON.stringify({ result: { summary: 'S', ocr: { full_text: 'HOST-044-EVIDENCE' }, uncertainty: [] } }))`,
+        );
+        const previousCli = process.env.MODLENS_DSH_CLI;
+        process.env.MODLENS_DSH_CLI = cli;
+        t.after(() => {
+            if (previousCli === undefined) delete process.env.MODLENS_DSH_CLI;
+            else process.env.MODLENS_DSH_CLI = previousCli;
+            rmSync(dir, { recursive: true, force: true });
+        });
+        const stored = await host.ctx.attachments.saveImage({
+            data: ONE_PIXEL_PNG,
+            mediaType: 'image/png',
+            name: 'host-044.png',
+        });
+        const { createUserMessage } = await hostLoad('@deepseek-ai/dsh-llm');
+        const send = async () => {
+            const chunks = [];
+            const quiet = console.error;
+            console.error = () => {};
+            try {
+                for await (const chunk of host.ctx.llm.stream({
+                    provider: UPSTREAM,
+                    model: 'auto',
+                    messages: [
+                        createUserMessage({
+                            content: [
+                                { type: 'text', text: 'what is in the picture?' },
+                                { type: 'image', attachment: stored },
+                            ],
+                            source: { kind: 'user' },
+                        }),
+                    ],
+                })) {
+                    chunks.push(chunk);
+                }
+            } finally {
+                console.error = quiet;
+            }
+            return chunks;
+        };
+        const first = await send();
+        const finish = first.at(-1);
+        assert.equal(finish?.type, 'finish');
+        assert.equal(finish.reason?.kind, 'stop', JSON.stringify(finish));
+        const text = first
+            .filter((chunk) => chunk.type === 'text-delta')
+            .map((chunk) => chunk.text)
+            .join('');
+        assert.equal(text, 'bridged ok');
+        assert.ok(
+            !first.some((chunk) => chunk.type === 'finish' && chunk.reason?.kind === 'error'),
+            'the refusal must not reach the caller',
+        );
+        assert.deepEqual(
+            chats.map(({ model, hasImage }) => ({ model, hasImage })),
+            [
+                { model: 'auto', hasImage: true },
+                { model: 'auto', hasImage: false },
+            ],
+        );
+        assert.ok(
+            chats[1].text.includes('HOST-044-EVIDENCE'),
+            'the retry carries the vision evidence',
+        );
+        // The model is remembered: the next image goes through the bridge at once.
+        const second = await send();
+        assert.equal(second.at(-1)?.reason?.kind, 'stop');
+        assert.deepEqual(
+            chats.slice(2).map(({ model, hasImage }) => ({ model, hasImage })),
+            [{ model: 'auto', hasImage: false }],
+        );
+        t.diagnostic(
+            `chat requests: ${chats.map((chat) => (chat.hasImage ? 'image' : 'text')).join(', ')}`,
         );
     },
 );

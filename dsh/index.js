@@ -413,6 +413,13 @@ function managerRuntime(ctx) {
       catalogRefresh: null,
       // When a failed model call last triggered a catalogue read (0: never).
       modelGoneRefreshAt: 0,
+      // Models whose image handling was only inferred and that refused an
+      // image this run; their image requests go through the bridge at once
+      // (see withImageRejectionFallback). In memory: a restart tries again.
+      imageRejectedModels: new Set(),
+      // The plugin-wide evidence cache, set by apply; the image fallback reads
+      // pictures through it like every wrapper route.
+      evidenceCache: null,
       settings: null,
       // DSH 0.2 only: route writes run in one background worker (see
       // queueMainRoutePersist); model calls wait for it in the llm/stream gate.
@@ -725,8 +732,11 @@ export function apply(ctx, config = {}) {
       // A TokensAPI call is passed through unchanged; one that failed because
       // the model is gone also starts a catalogue read (see
       // refreshAfterModelGone). The failure itself still reaches the caller.
+      // A model whose image handling was only inferred gets one more chance
+      // through the vision bridge when it refuses the picture.
+      const chunks = imageFallbackApplies(ctx, options) ? withImageRejectionFallback(ctx, options, next) : next()
       try {
-        for await (const chunk of next()) {
+        for await (const chunk of chunks) {
           if (chunk?.type === 'finish' && chunk.reason?.kind === 'error' && modelGoneFailure(chunk.reason.failure)) {
             refreshAfterModelGone(ctx)
           }
@@ -759,6 +769,7 @@ export function apply(ctx, config = {}) {
   // whichever surface asks first (issue #68; auto-read used to bypass
   // caching entirely and re-read every image on every step).
   const evidenceCache = new Map()
+  managed.evidenceCache = evidenceCache
   // Off by default since the vision provider converts at request time and
   // keeps the durable log (and the UI thumbnail) intact; turn it on only for
   // setups where images enter through a provider this plugin does not wrap.
@@ -1590,7 +1601,10 @@ function registerVisionProvider(ctx, config, ownProviders, evidenceCache) {
   const managedTokensApiRoute = config.upstream === TOKENSAPI.providerId
   const managedFallbackRoute = config.upstream === DEEPSEEK_OFFICIAL.upstreamProviderId
   const managedRuntime = managedTokensApiRoute ? managerRuntime(ctx) : null
-  const managedMode = (info) => managedVisionMode(info, managedRuntime?.visionModeByModel?.[info?.id])
+  // The managed route resolves an undeclared model to the default handling
+  // (see DEFAULT_UNKNOWN_VISION_MODE), the same answer the route itself uses.
+  const managedMode = (info) =>
+    managedModelRouteCapability(info, managedRuntime?.visionModeByModel?.[info?.id]).visionMode
   const shouldExpose = (info) =>
     managedTokensApiRoute
       ? managedMode(info) !== 'unknown'
@@ -3349,26 +3363,35 @@ function isHiddenManagedModel(id) {
 }
 
 /**
- * Image handling for a model that declares none.
+ * Image handling for a model that declares none (T0141, user decision
+ * 2026-12-14).
  *
- * The vision bridge keeps the main model text-only and sends images to the
- * vision model, which works whatever the main model actually supports. It is
- * therefore the safe default that makes every listed model usable the moment
- * it is selected; a model that really handles images natively is one settings
- * change away, and only loses image fidelity until then.
+ * Almost every chat model TokensAPI offers reads images now, and a router
+ * model such as `auto` cannot declare one capability for the models it picks.
+ * An undeclared model therefore receives the picture itself. The guess is
+ * covered: when TokensAPI answers such a request with an "images are not
+ * supported" error, {@link withImageRejectionFallback} sends the same request
+ * once more through the vision bridge, and later requests for that model go
+ * through the bridge straight away. A model that declares text-only input, a
+ * verified text-only family, or a mode the user chose keeps its own handling.
  */
-const DEFAULT_UNKNOWN_VISION_MODE = 'bridge'
+const DEFAULT_UNKNOWN_VISION_MODE = 'native'
 
 /**
  * Capability for routing, with the undeclared case resolved to the default.
  * @param model - managed model descriptor.
  * @param preferredMode - the user's recorded choice for this model, if any.
- * @returns a capability whose visionMode is never 'unknown'.
+ * @returns a capability whose visionMode is never 'unknown'; `source: 'default'`
+ *   marks the inferred case, the only one the image fallback applies to.
  */
 function managedModelRouteCapability(model, preferredMode = '') {
   const capability = managedModelCapability(model, preferredMode)
   if (capability.visionMode !== 'unknown') return capability
-  return { input: ['text'], visionMode: DEFAULT_UNKNOWN_VISION_MODE, source: 'default' }
+  return {
+    input: DEFAULT_UNKNOWN_VISION_MODE === 'native' ? ['text', 'image'] : ['text'],
+    visionMode: DEFAULT_UNKNOWN_VISION_MODE,
+    source: 'default',
+  }
 }
 
 function managedModelCapability(model, preferredMode = '') {
@@ -3609,7 +3632,9 @@ function publicModels(runtime) {
   }
   // Catalogue order ({@link orderCatalogModels}), the main model first like the composer's.
   return pinModelFirst(models, runtime.mainModel).map((model) => {
-    const capability = managedModelCapability(model, runtime.visionModeByModel[model.id])
+    // The handling in force, so the settings page shows what a request does;
+    // `source: 'default'` tells it the mode was inferred, not declared.
+    const capability = managedModelRouteCapability(model, runtime.visionModeByModel[model.id])
     let visionMode = capability.visionMode
     if (!runtime.visionProviderEnabled && visionMode === 'bridge') visionMode = 'direct'
     return publicManagedModel(runtime, {
@@ -4496,6 +4521,140 @@ function refreshAfterModelGone(ctx) {
   )
 }
 
+/** An image word, in the languages TokensAPI's upstreams answer in. */
+const IMAGE_REJECTION_SUBJECT = /\bimages?\b|image_url|\bvision\b|multi-?modal|图片|图像|视觉|多模态/iu
+/** A refusal, as opposed to a size, count or format complaint about an image. */
+const IMAGE_REJECTION_REFUSAL =
+  /not support|unsupported|doesn't support|does not accept|is only supported|only supported by|not (?:a )?multi-?modal|unknown variant|no endpoints? found that support|cannot (?:accept|process|read|handle)|不支持|无法(?:处理|识别|接受)|不接受/iu
+/** Failure codes that never mean "this model cannot take images". */
+const IMAGE_REJECTION_EXCLUDED_CODES = new Set([
+  'AUTH',
+  'RATE_LIMIT',
+  'QUOTA',
+  'ACCOUNT_QUOTA',
+  'ABORTED',
+  'TIMEOUT',
+  'TRANSPORT',
+  'CONTEXT_WINDOW_EXCEEDED',
+  'UNKNOWN_MODEL',
+])
+
+/**
+ * Whether a failed model call says the model does not take images.
+ *
+ * TokensAPI passes the upstream's 400 on, and pi-ai finishes it as
+ * `INVALID_REQUEST` (or `PI_AI_ERROR`) with the upstream text in the message:
+ * "image_url is only supported by certain models", "unknown variant
+ * `image_url`, expected `text`", "This model does not support image input",
+ * "当前模型不支持图片输入". Both an image word and a refusal must appear, so a
+ * picture that is too large, too many images (DSH's own offload code) or any
+ * unrelated 400 is not mistaken for one.
+ *
+ * @param failure - a finish chunk's failure, or a thrown error.
+ * @returns true when the model refused the image.
+ */
+function imageRejectedFailure(failure) {
+  if (!failure || failure.offloadImages !== undefined) return false
+  if (IMAGE_REJECTION_EXCLUDED_CODES.has(String(failure.code ?? ''))) return false
+  const status = Number(failure.status)
+  if (status === 401 || status === 403 || status === 429) return false
+  const text = String(failure.message ?? '')
+  return IMAGE_REJECTION_SUBJECT.test(text) && IMAGE_REJECTION_REFUSAL.test(text)
+}
+
+/**
+ * Whether a model call is covered by the image fallback.
+ *
+ * Only a direct TokensAPI call that carries images, for a model whose native
+ * image handling was inferred (`source: 'default'`): a declared, verified or
+ * user-chosen capability is trusted and its failure is reported as it is. The
+ * bridge's own forwarded calls are text already and are never retried.
+ *
+ * @param ctx - plugin context.
+ * @param options - the model call.
+ * @returns true when a refusal may be answered through the bridge.
+ */
+function imageFallbackApplies(ctx, options) {
+  const runtime = managerRuntime(ctx)
+  if (options?.provider !== TOKENSAPI.providerId || bridgeForwardedRequests.has(options)) return false
+  if (!runtime.visionProviderEnabled || !runtime.evidenceCache || typeof ctx.llm?.stream !== 'function') return false
+  if (!Array.isArray(options.messages) || !options.messages.some((message) => contentHasImage(message?.content))) {
+    return false
+  }
+  const model = runtime.models.find((entry) => entry.id === options.model) ?? { id: options.model }
+  return managedModelRouteCapability(model, runtime.visionModeByModel[options.model]).source === 'default'
+}
+
+/**
+ * Send a call whose model refused its images once more through the bridge.
+ *
+ * The first answer is watched only until the model starts answering: a
+ * refusal arrives before any content, so a call that has begun streaming is
+ * passed through unchanged. `usage` chunks seen before that point are held,
+ * so a refused attempt leaves no trace in the caller's stream. On a refusal
+ * the images become vision-model evidence (the same reads and cache as the
+ * wrapper routes) and the call is made again; the model is remembered, so its
+ * next image request goes to the bridge without being refused first.
+ *
+ * @param ctx - plugin context.
+ * @param options - the model call; {@link imageFallbackApplies} said yes.
+ * @param next - the waterfall's continuation, called at most once.
+ * @returns the chunks the caller sees.
+ */
+async function* withImageRejectionFallback(ctx, options, next) {
+  const runtime = managerRuntime(ctx)
+  if (!runtime.imageRejectedModels.has(options.model)) {
+    const held = []
+    let started = false
+    let refused = false
+    try {
+      for await (const chunk of next()) {
+        if (!started) {
+          if (chunk?.type === 'usage') {
+            held.push(chunk)
+            continue
+          }
+          if (
+            chunk?.type === 'finish' &&
+            chunk.reason?.kind === 'error' &&
+            imageRejectedFailure(chunk.reason.failure)
+          ) {
+            refused = true
+            break
+          }
+          started = true
+          yield* held
+        }
+        yield chunk
+      }
+    } catch (error) {
+      if (started || !imageRejectedFailure(error?.failure ?? error)) throw error
+      refused = true
+    }
+    if (!refused) {
+      if (!started) yield* held
+      return
+    }
+    runtime.imageRejectedModels.add(options.model)
+    console.error(
+      `[tokens-model-manager] ${options.model} refused an image; reading it through the vision bridge from now on`,
+    )
+  }
+  let messages
+  try {
+    messages = await convertImagesToEvidence(ctx, options.messages, options.signal, {
+      evidenceCache: runtime.evidenceCache,
+    })
+  } catch (error) {
+    const failure = { code: error?.code ?? 'MODLENS_VISION_READ_FAILED', message: String(error?.message ?? error) }
+    yield { type: 'finish', reason: { kind: options.signal?.aborted ? 'aborted' : 'error', failure } }
+    return
+  }
+  const forwarded = { ...options, messages }
+  bridgeForwardedRequests.add(forwarded)
+  yield* ctx.llm.stream(forwarded)
+}
+
 /**
  * Refresh a stale catalogue behind a status read that did not ask for one.
  *
@@ -4750,10 +4909,13 @@ async function setManagedModels(ctx, value, request = globalThis.fetch) {
   const automaticCapability = managedModelCapability(selected)
   const nextVisionModeByModel = reconcileVisionModeByModel(runtime.models, runtime.visionModeByModel)
   if (automaticCapability.source === 'unknown') {
+    // Only a mode the user chose is recorded. Without one the model keeps the
+    // inferred default, which is what lets the image fallback cover it.
     const requestedMode = Object.hasOwn(value ?? {}, 'visionMode')
       ? normalizeVisionMode(value.visionMode)
       : normalizeVisionMode(runtime.visionModeByModel[mainModel])
-    nextVisionModeByModel[mainModel] = requestedMode || DEFAULT_UNKNOWN_VISION_MODE
+    if (requestedMode) nextVisionModeByModel[mainModel] = requestedMode
+    else delete nextVisionModeByModel[mainModel]
   } else {
     delete nextVisionModeByModel[mainModel]
   }
@@ -4862,9 +5024,12 @@ async function selectMainModel(ctx, value, request = globalThis.fetch) {
   const automaticCapability = managedModelCapability(selected)
   const nextVisionModeByModel = reconcileVisionModeByModel(runtime.models, runtime.visionModeByModel)
   if (automaticCapability.source === 'unknown') {
-    // Record the default rather than refusing: the model is usable at once and
-    // the settings page shows the mode in force, which the user can change.
-    nextVisionModeByModel[model] = normalizeVisionMode(runtime.visionModeByModel[model]) || DEFAULT_UNKNOWN_VISION_MODE
+    // A composer pick is not a decision about images: keep a mode the user
+    // recorded on the settings page, and otherwise record nothing, so the
+    // model stays on the inferred default (and its image fallback).
+    const recorded = normalizeVisionMode(runtime.visionModeByModel[model])
+    if (recorded) nextVisionModeByModel[model] = recorded
+    else delete nextVisionModeByModel[model]
   } else {
     delete nextVisionModeByModel[model]
   }
@@ -5343,6 +5508,9 @@ export const __modelManager = {
   normalizeVisionModeByModel,
   reconcileVisionModeByModel,
   managedModelCapability,
+  managedModelRouteCapability,
+  imageRejectedFailure,
+  imageFallbackApplies,
   managedModelInput,
   managedModelContextWindow,
   managedModelMaxTokens,
