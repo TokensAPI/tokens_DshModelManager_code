@@ -2,6 +2,10 @@
 
 English release notes. The same entries in Chinese are in `CHANGELOG.md`.
 
+## 0.2.35 - 2026-12-14
+
+- Fix: opening a conversation whose model differs from the default one (for example one answered by deepseek-v4.1-flash and then continued on qwen3.8-flash-next) and then its Trajectory page could freeze the window until a reload. Every change to the session list made the plugin check that conversation's model again, and the check itself changed the session list, so it never stopped. A conversation that already has its own model is now checked once and keeps that model; a conversation without a choice still gets the default model. This holds on DSH 0.2.1 and 0.2.3 alike.
+
 ## 0.2.34 - 2026-12-11
 
 - One version now serves both DSH 0.2.1 (TokensCowork 0.7) and DSH 0.2.3 (the new base). The 0.2.33 context fix (a model TokensAPI does not size gets 256K instead of the main model's 1M) holds on DSH 0.2.3 as well, and DSH 0.2.3's own 1M default no longer reaches those models.

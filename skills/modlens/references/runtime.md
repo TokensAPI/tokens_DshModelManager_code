@@ -8,7 +8,7 @@ shell syntax.
 
 ## Pinned version
 
-- Pinned CLI version: 0.2.34
+- Pinned CLI version: 0.2.35
 - npm package: `@tokens/dsh-model-manager`
 - CLI binary name: `modlens`
 
