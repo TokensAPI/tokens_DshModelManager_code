@@ -730,6 +730,8 @@ test(
         let catalogUp = false;
         const catalogCalls = [];
         globalThis.fetch = async (url) => {
+            const policy = modelPolicyAnswer(url);
+            if (policy) return policy;
             catalogCalls.push(String(url));
             if (!catalogUp) return { ok: false, status: 503, json: async () => ({}) };
             return {
@@ -855,6 +857,31 @@ const NOT_CONVERSATION = [
  * @param ready - `(body, selection) => boolean`, the settled state.
  * @param entries - the `/models` entries to serve; the user's catalogue by default.
  */
+/**
+ * The market's model policy as a stand-in answers it (T0143): Claude shown,
+ * gpt-* and codex* hidden as by default. Every case that serves a catalogue
+ * through the global fetch answers this URL too, and never counts it as a
+ * catalogue read.
+ * @param url - the requested URL.
+ * @returns the answer for a policy read, or null for anything else.
+ */
+function modelPolicyAnswer(url) {
+    if (!String(url instanceof Request ? url.url : url).endsWith('/v1/model-policy')) return null;
+    return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+            schemaVersion: 1,
+            updatedAt: '2026-12-15T08:00:00.000Z',
+            rules: [
+                { pattern: 'gpt-*', visible: false },
+                { pattern: 'codex*', visible: false },
+                { pattern: 'claude-*', visible: true },
+            ],
+        }),
+    };
+}
+
 async function startOnUserCatalog(
     t,
     defaultModel,
@@ -865,6 +892,8 @@ async function startOnUserCatalog(
     const host = await liveHost(t, { defaultModel, config });
     const catalogCalls = [];
     globalThis.fetch = async (url) => {
+        const policy = modelPolicyAnswer(url);
+        if (policy) return policy;
         catalogCalls.push(String(url));
         return {
             ok: true,
@@ -1134,6 +1163,8 @@ test(
         globalThis.fetch = async (url, init) => {
             const target = String(url instanceof Request ? url.url : url);
             if (target.startsWith(api.origin)) return host.hostFetch(url, init);
+            const policy = modelPolicyAnswer(target);
+            if (policy) return policy;
             if (!target.startsWith(official)) {
                 elsewhere.push(target);
                 throw new Error(`no request may leave this case: ${target}`);

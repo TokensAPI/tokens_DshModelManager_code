@@ -44,7 +44,11 @@ const reportedModels = (status) => status.models.map((model) => model.id);
 
 /** The TokensAPI model list the plugin fetches for its own two lists. */
 function catalogResponse(reads) {
-    return async () => {
+    return async (url) => {
+        // The market's model policy is read beside the catalogue (T0143); the
+        // market being down leaves the built-in rules, and is not a catalogue read.
+        if (String(url ?? '').endsWith('/v1/model-policy'))
+            return { status: 503, json: async () => ({}) };
         reads.push('tokensapi-catalog');
         return {
             status: 200,
