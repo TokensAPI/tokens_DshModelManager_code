@@ -2,7 +2,7 @@
 
 English release notes. The same entries in Chinese are in `CHANGELOG.md`.
 
-## Unreleased
+## 0.2.36 - 2026-12-15
 
 - A model that declares no input types (such as TokensAPI's new router model `auto`) now reads images itself by default instead of having the vision model turn them into text first. Models that declare text-only input, known text-only models, and any image handling you chose on the Models settings page keep their handling.
 - Safety net: if such a model answers that it does not support images, the plugin has the vision model read the picture and sends the request once more, so the error never reaches you; after that, that model's images go through the vision model straight away (until the app restarts).
