@@ -5117,7 +5117,10 @@ describe('dsh plugin adapter base (T0033)', () => {
     it('reloads the managed catalogue for the managed key, and for nothing else', async () => {
         const stored = new Map<string, string>();
         let reads = 0;
-        const catalog = async () => {
+        const catalog = async (url?: unknown) => {
+            // The model policy is read beside the catalogue (T0143); not counted.
+            if (String(url ?? '').endsWith('/v1/model-policy'))
+                return { status: 404, json: async () => ({}) };
             reads += 1;
             return {
                 status: 200,

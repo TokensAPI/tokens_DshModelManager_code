@@ -60,12 +60,11 @@ const ANTHROPIC_ONLY_MODEL_ID = /(?:^|\/)claude(?:-|$)/i
  * - `segmentEnd`: any segment, trailing digits dropped, ends with one of these
  *   (`ocr` catches `deepseek-ocr`, `got-ocr2.0`, `PaddleOCR-VL` and `olmocr-7b`).
  *
- * `gpt` is the only rule a setting can lift (`allowGptModels`); the others
- * name kinds of model a conversation can never use.
+ * These name kinds of model a conversation can never use; nothing lifts them,
+ * neither the market's model policy nor a setting. Which conversation models
+ * are shown is the model policy's business ({@link DEFAULT_MODEL_POLICY}).
  */
 const EXCLUDED_MODEL_RULES = Object.freeze([
-  { kind: 'gpt', first: ['gpt'] },
-  { kind: 'codex', firstPrefix: ['codex'], segment: ['codex'] },
   { kind: 'embedding', segment: ['embed', 'embedding', 'rerank', 'reranker'] },
   { kind: 'speech', segment: ['asr', 'tts', 'whisper', 'audio', 'speech'] },
   {
@@ -88,10 +87,79 @@ const EXCLUDED_MODEL_RULES = Object.freeze([
 const MODEL_VENDOR_ORDER = Object.freeze(['deepseek', 'qwen', 'kimi', 'glm', 'gemma', 'claude'])
 
 /**
+ * Which conversation models TokensCowork shows when the market has not said
+ * (T0143, user decision 2026-12-15): gpt-*, codex* and claude-* are hidden.
+ * The market's model policy replaces this list as a whole once it answers.
+ */
+const DEFAULT_MODEL_POLICY = Object.freeze([
+  Object.freeze({ pattern: 'gpt-*', visible: false }),
+  Object.freeze({ pattern: 'codex*', visible: false }),
+  Object.freeze({ pattern: 'claude-*', visible: false }),
+])
+
+/** Where the model policy is read; the plugin config's `marketBaseURL` overrides it. */
+const DEFAULT_MARKET_BASE_URL = 'https://market.tokensapi.ai'
+const MODEL_POLICY_TIMEOUT_MS = 5_000
+const MODEL_POLICY_PATTERN = /^[a-z0-9._-]{1,127}\*?$/u
+const MAX_MODEL_POLICY_RULES = 1_000
+
+/**
+ * The model policy's rules from a `/v1/model-policy` body, or null when the
+ * body is not a policy this client understands (then the last valid one, or
+ * the default, stays in force). One bad rule rejects the whole answer: a
+ * half-read policy could show a model the market meant to hide.
+ * @param payload - the parsed JSON body.
+ * @returns frozen rules, or null.
+ */
+function parseModelPolicy(payload) {
+  if (payload === null || typeof payload !== 'object' || Array.isArray(payload)) return null
+  if (payload.schemaVersion !== 1 || !Array.isArray(payload.rules)) return null
+  if (payload.rules.length > MAX_MODEL_POLICY_RULES) return null
+  const rules = []
+  for (const rule of payload.rules) {
+    const pattern = rule?.pattern
+    if (typeof pattern !== 'string' || pattern.length > 128 || !MODEL_POLICY_PATTERN.test(pattern)) return null
+    if (typeof rule.visible !== 'boolean') return null
+    rules.push(Object.freeze({ pattern, visible: rule.visible }))
+  }
+  return Object.freeze(rules)
+}
+
+/**
+ * The policy rule that decides a model: an exact name before any prefix, a
+ * longer prefix before a shorter one.
+ * @param name - bare, lower-case model name.
+ * @param rules - policy rules.
+ * @returns the deciding rule, or null when none matches.
+ */
+function modelPolicyRule(name, rules) {
+  let best = null
+  let bestRank = -1
+  for (const rule of rules) {
+    const prefix = rule.pattern.endsWith('*')
+    const stem = prefix ? rule.pattern.slice(0, -1) : rule.pattern
+    if (prefix ? !name.startsWith(stem) : name !== stem) continue
+    // An exact name outranks every prefix, whatever their lengths.
+    const rank = prefix ? stem.length : 1_000 + stem.length
+    if (rank > bestRank) {
+      best = rule
+      bestRank = rank
+    }
+  }
+  return best
+}
+
+/**
  * Which exclusion rule a model id falls under, if any.
+ *
+ * In order: a kind of model a conversation can never use is always out; then
+ * `allowGpt` (the local `allowGptModels`) shows gpt-* whatever the policy
+ * says; then the model policy (the market's last valid answer, else
+ * {@link DEFAULT_MODEL_POLICY}) decides, the most specific rule first.
+ *
  * @param id - model id as the catalogue lists it.
- * @param options - `allowGpt` lifts the `gpt` rule.
- * @returns the rule's kind, or '' for a conversation model.
+ * @param options - `allowGpt` shows gpt-*; `policy` is the rule list in force.
+ * @returns the rule's kind ('policy' for a model the policy hides), or '' for a shown model.
  */
 function excludedModelKind(id, options = {}) {
   const name = String(id ?? '')
@@ -100,6 +168,19 @@ function excludedModelKind(id, options = {}) {
     .pop()
   const segments = name.split(/[-_.]/).filter(Boolean)
   if (segments.length === 0) return ''
+  const kind = nonConversationModelKind(segments)
+  if (kind) return kind
+  if (options.allowGpt === true && segments[0] === 'gpt') return ''
+  const rule = modelPolicyRule(name, Array.isArray(options.policy) ? options.policy : DEFAULT_MODEL_POLICY)
+  return rule && rule.visible === false ? 'policy' : ''
+}
+
+/**
+ * The kind of a model no conversation can use, from its name segments.
+ * @param segments - the lower-case name split at `-`, `_`, `.`.
+ * @returns the rule's kind, or ''.
+ */
+function nonConversationModelKind(segments) {
   const hasRun = (word, from) => {
     const run = word.split('-')
     for (let i = from; i + run.length <= segments.length; i++) {
@@ -108,7 +189,6 @@ function excludedModelKind(id, options = {}) {
     return false
   }
   for (const rule of EXCLUDED_MODEL_RULES) {
-    if (rule.kind === 'gpt' && options.allowGpt === true) continue
     if (rule.first?.includes(segments[0])) return rule.kind
     if (rule.firstPrefix?.some((word) => segments[0].startsWith(word))) return rule.kind
     if (rule.segment?.some((word) => hasRun(word, 0))) return rule.kind
@@ -122,15 +202,88 @@ function excludedModelKind(id, options = {}) {
 /**
  * Whether TokensCowork keeps a model out of every list (pickers, routes, vision candidates).
  * @param id - model id.
- * @param options - `allowGpt` lifts the `gpt` rule.
+ * @param options - see {@link excludedModelKind}.
  */
 function isExcludedModelId(id, options = {}) {
   return excludedModelKind(id, options) !== ''
 }
 
-/** The catalogue filter options for a runtime: just the GPT switch. */
+/** The catalogue filter options for a runtime: the GPT switch and the model policy in force. */
 function catalogFilter(runtime) {
-  return { allowGpt: runtime?.allowGptModels === true }
+  return {
+    allowGpt: runtime?.allowGptModels === true,
+    policy: Array.isArray(runtime?.modelPolicy) ? runtime.modelPolicy : DEFAULT_MODEL_POLICY,
+  }
+}
+
+/**
+ * The market address from the plugin config, checked like the TokensAPI one.
+ * @param value - `marketBaseURL` as configured.
+ * @returns the normalised address; the default when unset or invalid.
+ */
+function normalizeMarketBaseURL(value) {
+  if (value === undefined || value === null || value === '') return DEFAULT_MARKET_BASE_URL
+  try {
+    if (typeof value !== 'string') throw new TypeError('接口地址格式无效')
+    return normalizeManagedBaseURL(value)
+  } catch (error) {
+    console.error(`[tokens-model-manager] marketBaseURL ignored: ${error?.message ?? error}`)
+    return DEFAULT_MARKET_BASE_URL
+  }
+}
+
+/**
+ * Read the market's model policy for this key and keep it if it is valid.
+ *
+ * Never throws and never holds the catalogue up beyond its 5 s deadline: a
+ * failed read (offline, timeout, non-200, a body that is not a policy) leaves
+ * the last valid policy in force, or the default when there never was one.
+ * The key goes to the market address only, as the market's catalogue
+ * endpoints already receive it.
+ *
+ * @param runtime - manager runtime.
+ * @param apiKey - the TokensAPI key.
+ * @param request - fetch.
+ * @returns the rules in force afterwards.
+ */
+async function refreshModelPolicy(runtime, apiKey, request = globalThis.fetch) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), MODEL_POLICY_TIMEOUT_MS)
+  try {
+    const response = await abortableWait(
+      Promise.resolve().then(() =>
+        request(`${runtime.marketBaseURL ?? DEFAULT_MARKET_BASE_URL}/v1/model-policy`, {
+          method: 'GET',
+          headers: { authorization: `Bearer ${apiKey}`, accept: 'application/json' },
+          redirect: 'error',
+          signal: controller.signal,
+        }),
+      ),
+      controller.signal,
+    )
+    if (response?.status !== 200) {
+      throw new Error(Number.isInteger(response?.status) ? `status ${response.status}` : 'no response')
+    }
+    const payload = await abortableWait(
+      Promise.resolve().then(() => response.json()),
+      controller.signal,
+    )
+    const rules = parseModelPolicy(payload)
+    if (!rules) throw new SyntaxError('not a model policy')
+    runtime.modelPolicy = rules
+  } catch (error) {
+    // Never the key, the body or a transport message: only the kind of failure.
+    const status = /^status \d{3}$/u.test(String(error?.message)) ? error.message : ''
+    const reason = controller.signal.aborted
+      ? 'timeout'
+      : status || (error instanceof SyntaxError ? 'not a model policy' : 'network')
+    console.warn(
+      `[tokens-model-manager] model policy unavailable (${reason}); keeping the ${Array.isArray(runtime.modelPolicy) ? 'last valid' : 'built-in'} rules`,
+    )
+  } finally {
+    clearTimeout(timer)
+  }
+  return catalogFilter(runtime).policy
 }
 
 /**
@@ -406,8 +559,13 @@ function managerRuntime(ctx) {
       visionModel: TOKENSAPI.visionModel,
       visionFamilies: DEFAULT_VISION_FAMILIES,
       visionProviderEnabled: true,
-      // Plugin entry config, not a saved setting: lifts the gpt-* exclusion.
+      // Plugin entry config, not a saved setting: shows gpt-* whatever the policy says.
       allowGptModels: false,
+      // Plugin entry config: where the model policy is read (T0143).
+      marketBaseURL: DEFAULT_MARKET_BASE_URL,
+      // The market's last valid model policy, in memory; null: never read,
+      // the default rules apply (see refreshModelPolicy).
+      modelPolicy: null,
       models: [],
       // When `models` last came from TokensAPI (0: never) and the refresh in
       // flight (see refreshManagedCatalog).
@@ -521,6 +679,8 @@ export function createManagerConfig(z) {
     // Edited in the profile's entry config, never by the settings page: gpt-*
     // models stay out of every list until this is set to true.
     allowGptModels: z.boolean().default(false),
+    // Edited in the profile's entry config: where the model policy is read.
+    marketBaseURL: z.string().default(DEFAULT_MARKET_BASE_URL),
   })
 }
 
@@ -809,6 +969,7 @@ export function apply(ctx, config = {}) {
   managed.visionFamilies = Array.isArray(config.families) ? [...config.families] : DEFAULT_VISION_FAMILIES
   managed.visionProviderEnabled = config.visionProvider !== false
   managed.allowGptModels = config.allowGptModels === true
+  managed.marketBaseURL = normalizeMarketBaseURL(config.marketBaseURL)
   // One evidence cache for the whole plugin: every wrapper route and the
   // auto-read path share it, so the same pasted attachment is read once,
   // whichever surface asks first (issue #68; auto-read used to bypass
@@ -4499,11 +4660,10 @@ function refreshManagedCatalog(ctx, request) {
 
 async function loadManagedCatalog(ctx, request) {
   const runtime = managerRuntime(ctx)
-  const models = await validateManagedCredential(
-    resolvedCredentialValue(await ctx.credentials.resolve(TOKENSAPI.credentialRef)),
-    request,
-    undefined,
-    catalogFilter(runtime),
+  const apiKey = resolvedCredentialValue(await ctx.credentials.resolve(TOKENSAPI.credentialRef))
+  const policy = refreshModelPolicy(runtime, apiKey, request)
+  const models = await validateManagedCredential(apiKey, request, undefined, () =>
+    policy.then(() => catalogFilter(runtime)),
   )
   runtime.modelsFetchedAt = Date.now()
   if (runtime.models.length > 0 && JSON.stringify(runtime.models) === JSON.stringify(models)) return
@@ -4897,7 +5057,9 @@ class ManagedCredentialError extends Error {
  * metadata. A successful body is reduced to bounded public model metadata.
  */
 async function validateManagedCredential(apiKey, request = globalThis.fetch, signal, filter = {}) {
-  const parse = (response) => parseManagedModels(response, filter)
+  // A function filter is resolved once the catalogue has arrived, so the model
+  // policy read runs alongside the catalogue instead of before it.
+  const parse = async (response) => parseManagedModels(response, typeof filter === 'function' ? await filter() : filter)
   return requestModelCatalog(`${TOKENSAPI.baseURL}/models`, apiKey, 'TokensAPI', parse, request, signal)
 }
 
@@ -4905,7 +5067,10 @@ async function validateManagedCredential(apiKey, request = globalThis.fetch, sig
 async function setManagedCredential(ctx, value, request = globalThis.fetch) {
   const apiKey = normalizeManagedCredential(value)
   const runtime = managerRuntime(ctx)
-  const models = await validateManagedCredential(apiKey, request, undefined, catalogFilter(runtime))
+  const policy = refreshModelPolicy(runtime, apiKey, request)
+  const models = await validateManagedCredential(apiKey, request, undefined, () =>
+    policy.then(() => catalogFilter(runtime)),
+  )
   const previousModels = runtime.models
   const previousVisionModeByModel = runtime.visionModeByModel
   const previousSelection = { mainModel: runtime.mainModel, visionModel: runtime.visionModel }
@@ -5528,6 +5693,10 @@ export const __modelManager = {
   },
   hiddenManagedModelIds: HIDDEN_MANAGED_MODEL_IDS,
   excludedModelRules: EXCLUDED_MODEL_RULES,
+  defaultModelPolicy: DEFAULT_MODEL_POLICY,
+  parseModelPolicy,
+  modelPolicyRule,
+  normalizeMarketBaseURL,
   modelVendorOrder: MODEL_VENDOR_ORDER,
   excludedModelKind,
   orderCatalogModels,

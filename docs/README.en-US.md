@@ -56,16 +56,28 @@ settings dropdowns, the composer, the models handed to the kernel and the vision
 candidates all use the same filtered list. An entry that declares
 `supported_endpoint_types` must include a chat endpoint; then names are matched
 by segment (split at `-`, `_`, `.`, case-insensitive, never as a substring)
-against GPT (`gpt-…`), Codex (`codex…` or a `codex` segment), embedding/rerank,
+against embedding/rerank,
 speech (`asr`, `tts`, `whisper`, `audio`, `speech`), image/video generation
 (`dall-e`, `image-gen`, `flux`, `sora`, `seedream`, `seedance`, `wanx`, `kling`,
 `t2i`, `t2v`), moderation, and decision models (`startlux…`). The table is
-`EXCLUDED_MODEL_RULES` in `dsh/index.js`. A saved model the filter excludes is
-replaced like an offline one, with the notice "Model A is not available in
-TokensCowork; switched to B." GPT is governed by the `allowGptModels` plugin
-setting (default `false`): set `allowGptModels: true` in the `config` of the
-`tokens-model-manager` entry in the profile's `cordis.patch.yml` and restart; it brings back `gpt-*`
-only.
+`EXCLUDED_MODEL_RULES` in `dsh/index.js`; no rule can bring these back.
+
+Which of the remaining chat models are shown is decided by the market's model
+management (T0143): with every catalogue read the plugin requests
+`<marketBaseURL>/v1/model-policy` with the TokensAPI key (default
+`https://market.tokensapi.ai`, 5 s timeout) and shows or hides models by its
+rules; an exact name beats a prefix, and a longer prefix beats a shorter one.
+When no policy can be read (offline, timeout, non-200, malformed) the last valid
+one from this run stays in force; before any, the built-in default hides
+`gpt-*`, `codex*` and `claude-*`. `marketBaseURL` in the entry's `config`
+overrides the address (checked like the API address: HTTPS, or HTTP on
+loopback). A saved model the filter excludes is replaced like an offline one,
+with the notice "Model A is not available in TokensCowork; switched to B."
+
+The `allowGptModels` plugin setting (default `false`) comes first: set
+`allowGptModels: true` in the `config` of the `tokens-model-manager` entry
+in the profile's `cordis.patch.yml` and restart, and `gpt-*` is shown
+whatever the market's rules say.
 
 The user enters only one API key in Settings → Models. DSH's credential service
 stores it; normal status responses and logs never contain the key. The settings

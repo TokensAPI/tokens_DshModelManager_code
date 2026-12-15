@@ -186,7 +186,10 @@ describe('offline fallback and complete catalog deadlines', () => {
         expect((await read('/tokens/model-manager')).authenticated).toBe(true);
         expect(request).not.toHaveBeenCalled();
         expect((await read('/tokens/model-manager?refresh=1')).modelListError).toBeTruthy();
-        expect(request).toHaveBeenCalledTimes(1);
+        // One catalogue read; the model policy is read beside it (T0143).
+        const urls = request.mock.calls.map(([url]) => String(url));
+        expect(urls.filter((url) => !isModelPolicyRead(url))).toHaveLength(1);
+        expect(urls.filter((url) => isModelPolicyRead(url))).toHaveLength(1);
     });
 
     it('saves, switches both ways and restores saved fallback without contacting primary', async () => {
@@ -415,6 +418,31 @@ describe('offline fallback and complete catalog deadlines', () => {
     }
 });
 
+/**
+ * The market's model policy (T0143). The plugin reads it with every catalogue
+ * read, through the same fetch. Claude is hidden by default since T0143, so
+ * the suites that cover the Claude protocol run with a policy that shows it,
+ * the way the market can; gpt-* and codex* stay hidden as by default.
+ */
+const MODEL_POLICY_PATH = '/v1/model-policy';
+function isModelPolicyRead(url: unknown): boolean {
+    const target = url instanceof Request ? url.url : String(url ?? '');
+    return target.endsWith(MODEL_POLICY_PATH);
+}
+const CLAUDE_SHOWN_POLICY = {
+    schemaVersion: 1,
+    updatedAt: '2026-12-15T08:00:00.000Z',
+    rules: [
+        { pattern: 'gpt-*', visible: false },
+        { pattern: 'codex*', visible: false },
+        { pattern: 'claude-*', visible: true },
+    ],
+};
+const policyAnswer = (body: unknown = CLAUDE_SHOWN_POLICY) => ({
+    status: 200,
+    json: async () => body,
+});
+
 const API_MODELS = [
     {
         // The product default since 0.2.32. Reads images natively by the
@@ -535,7 +563,9 @@ function directPublic(models: ReturnType<typeof gptAware>) {
     }));
 }
 
-const VALID_RESPONSE = async () => ({
+const VALID_RESPONSE = async (url?: unknown) =>
+    isModelPolicyRead(url) ? policyAnswer() : catalogueAnswer();
+const catalogueAnswer = () => ({
     status: 200,
     json: async () => ({
         data: API_MODELS.map((model) => ({
@@ -559,13 +589,18 @@ const VALID_RESPONSE_AND_PROTOCOL = async (
             headers: { 'content-type': 'text/event-stream' },
         });
     }
-    return VALID_RESPONSE();
+    return VALID_RESPONSE(_url);
 };
 
 const FUTURE_MODEL_ID = 'future-omni-2027';
 
 function managedResponseWithFuture(inputModalities?: string[]) {
-    return async () => ({
+    return async (url?: unknown) =>
+        isModelPolicyRead(url) ? policyAnswer() : futureCatalogue(inputModalities);
+}
+
+function futureCatalogue(inputModalities?: string[]) {
+    return {
         status: 200,
         json: async () => ({
             data: [
@@ -586,7 +621,7 @@ function managedResponseWithFuture(inputModalities?: string[]) {
                 },
             ],
         }),
-    });
+    };
 }
 
 // Listed in catalogue order: no dates, so the deepseek group comes first
@@ -3919,9 +3954,12 @@ describe('models TokensAPI no longer offers (T0064)', () => {
         return { ctx, credential, selections, values };
     }
 
-    /** A TokensAPI catalogue with exactly these entries. */
+    /** A TokensAPI catalogue with exactly these entries (the market shows Claude). */
     function catalog(entries: Array<Record<string, unknown>>) {
-        return async () => ({ status: 200, json: async () => ({ data: entries }) });
+        return async (url?: unknown) =>
+            isModelPolicyRead(url)
+                ? policyAnswer()
+                : { status: 200, json: async () => ({ data: entries }) };
     }
     const chat = (id: string) => ({ id, supported_endpoint_types: ['openai'] });
     const failures: Array<[string, () => Promise<unknown>]> = [
@@ -4255,17 +4293,19 @@ describe('models TokensAPI no longer offers (T0064)', () => {
 
     // One per rule at least; the user's own list (2026-11-03) is in here verbatim.
     const EXCLUDED: Array<[string, string]> = [
-        ['gpt-5.5', 'gpt'],
-        ['gpt-5.6-sol', 'gpt'],
-        ['gpt-5.6-luna', 'gpt'],
-        ['gpt-5.6-terra', 'gpt'],
-        ['gpt-6-sol', 'gpt'],
-        ['gpt-6-astra', 'gpt'],
-        ['gpt-6.1-sol', 'gpt'],
-        ['GPT-7_Future', 'gpt'],
-        ['openai/gpt-7-future', 'gpt'],
-        ['codex-auto-review', 'codex'],
-        ['acme-codex-mini', 'codex'],
+        ['gpt-5.5', 'policy'],
+        ['gpt-5.6-sol', 'policy'],
+        ['gpt-5.6-luna', 'policy'],
+        ['gpt-5.6-terra', 'policy'],
+        ['gpt-6-sol', 'policy'],
+        ['gpt-6-astra', 'policy'],
+        ['gpt-6.1-sol', 'policy'],
+        ['GPT-7_Future', 'policy'],
+        ['openai/gpt-7-future', 'policy'],
+        ['codex-auto-review', 'policy'],
+        // Hidden by the default model policy (T0143), which the market can lift.
+        ['claude-opus-5-5', 'policy'],
+        ['anthropic/claude-sonnet-5-5', 'policy'],
         ['qwen3-embedding', 'embedding'],
         ['text-embedding-3-small', 'embedding'],
         ['nomic-embed-text', 'embedding'],
@@ -4304,7 +4344,10 @@ describe('models TokensAPI no longer offers (T0064)', () => {
         'qwen3.8-flash-next',
         'qwen3-vl-plus',
         'kimi-k3',
-        'claude-opus-5-5',
+        // The default policy hides codex* by prefix only, as the market's
+        // patterns do; a codex inside a name is the market's to hide.
+        'acme-codex-mini',
+        'claude3-chat',
         'glm-5.3-flashx',
         'gemma-4-27b-a4b',
         'nemotron-3.5-lightning-30b-a3b',
@@ -4329,21 +4372,12 @@ describe('models TokensAPI no longer offers (T0064)', () => {
             __modelManager.excludedModelRules.map((rule: { kind: string }) => rule.kind),
         );
         expect([...kinds].sort()).toEqual(
-            [
-                'codex',
-                'decision',
-                'embedding',
-                'gpt',
-                'media',
-                'moderation',
-                'ocr',
-                'speech',
-            ].sort(),
+            ['decision', 'embedding', 'media', 'moderation', 'ocr', 'speech'].sort(),
         );
         // The switch lifts gpt-* only; Codex and the rest stay out.
         expect(__modelManager.excludedModelKind('gpt-6-sol', { allowGpt: true })).toBe('');
         expect(__modelManager.excludedModelKind('codex-auto-review', { allowGpt: true })).toBe(
-            'codex',
+            'policy',
         );
         expect(__modelManager.excludedModelKind('qwen3-embedding', { allowGpt: true })).toBe(
             'embedding',
@@ -4357,7 +4391,9 @@ describe('models TokensAPI no longer offers (T0064)', () => {
         const ids = (models: Array<{ id: string }>) => models.map((model) => model.id).sort();
         expect(ids(await __modelManager.parseManagedModels(response))).toEqual([...KEPT].sort());
         expect(ids(await __modelManager.parseFallbackModels(response))).toEqual([...KEPT].sort());
-        const gpt = EXCLUDED.filter(([, kind]) => kind === 'gpt').map(([id]) => id);
+        const gpt = EXCLUDED.filter(([id]) =>
+            /^gpt[-_.]/u.test(id.toLowerCase().split('/').pop() ?? ''),
+        ).map(([id]) => id);
         expect(ids(await __modelManager.parseManagedModels(response, { allowGpt: true }))).toEqual(
             [...gpt, ...KEPT].sort(),
         );
@@ -4518,7 +4554,9 @@ describe('models TokensAPI no longer offers (T0064)', () => {
         'claude-opus-5-5',
         'claude-sonnet-4-8',
     ];
-    const orderOf = async (entries: Array<Record<string, unknown>>, filter = {}) => {
+    // Ordering is the point here, Claude included: the market shows it.
+    const orderOf = async (entries: Array<Record<string, unknown>>, options = {}) => {
+        const filter = { policy: CLAUDE_SHOWN_POLICY.rules, ...options };
         const response = { json: async () => ({ data: entries }) };
         const managed = await __modelManager.parseManagedModels(response, filter);
         const fallback = await __modelManager.parseFallbackModels(response, filter);
@@ -4746,6 +4784,8 @@ describe('catalogue refresh while Desktop stays open (T0116)', () => {
         const served = { ids: [...BASE], fail: false };
         const reads: string[] = [];
         const request = vi.fn(async (url: string) => {
+            // The model policy read beside every catalogue read is not counted.
+            if (isModelPolicyRead(url)) return policyAnswer();
             reads.push(String(url));
             if (served.fail) return { status: 503, json: async () => ({}) };
             return { status: 200, json: async () => ({ data: served.ids.map(chat) }) };
@@ -5622,5 +5662,311 @@ describe('undeclared models default to native images (T0141)', () => {
         await expect(
             __modelManager.resolveManagedMainRoute(chosen.ctx, 'router-preview'),
         ).resolves.toMatchObject({ visionMode: 'bridge', input: ['text'] });
+    });
+});
+
+describe('market model policy (T0143)', () => {
+    const MARKET = 'https://market.tokensapi.ai';
+    const KEY = 'tk-policy-secret';
+    const IDS = [
+        'deepseek-v4.1-flash',
+        'qwen3.8-flash-next',
+        'qwen3.6-35b-a3b',
+        'claude-opus-5-5',
+        'claude-sonnet-5-5',
+        'gpt-6-sol',
+        'codex-auto-review',
+        'qwen3-embedding',
+    ];
+    const chat = (id: string) => ({ id, supported_endpoint_types: ['openai'] });
+    type Answer = () => Promise<unknown> | unknown;
+    type Call = { url: string; headers: Record<string, string>; redirect?: string };
+
+    /** A started plugin whose fetch serves the catalogue and `policy` for the market. */
+    function started(config: Record<string, unknown> = {}, saved: Record<string, unknown> = {}) {
+        const credential = credentialHarness(KEY, true);
+        const values = new Map<string, Record<string, unknown>>([
+            [TOKENSAPI.settingsNamespace, { baseURL: TOKENSAPI.baseURL, ...saved }],
+            [TOKENSAPI.llmSettingsNamespace, { providers: {} }],
+        ]);
+        const settings = {
+            register: (
+                namespace: string,
+                _schema: unknown,
+                options?: { base?: Record<string, unknown> },
+            ) => {
+                if (!values.has(namespace)) values.set(namespace, { ...(options?.base ?? {}) });
+                return { get: () => values.get(namespace) };
+            },
+            get: (namespace: string) => values.get(namespace),
+            update: async (namespace: string, patch: Record<string, unknown>) => {
+                values.set(namespace, { ...(values.get(namespace) ?? {}), ...patch });
+            },
+        };
+        const ctx = {
+            ...credential.ctx,
+            tools: { register: () => {} },
+            inject: (services: string[], callback: (scope: Record<string, unknown>) => void) => {
+                if (services.includes('settings')) callback({ settings });
+            },
+        };
+        apply(ctx, { visionProvider: false, settingsCard: false, pasteToPath: false, ...config });
+        const calls: Call[] = [];
+        const served: { policy: Answer } = { policy: () => policyAnswer() };
+        const request = async (
+            url: string,
+            init?: { headers?: Record<string, string>; redirect?: string },
+        ) => {
+            calls.push({
+                url: String(url),
+                headers: { ...(init?.headers ?? {}) },
+                redirect: init?.redirect,
+            });
+            if (isModelPolicyRead(url)) return served.policy();
+            return { status: 200, json: async () => ({ data: IDS.map(chat) }) };
+        };
+        const listed = async () => {
+            const status = await __modelManager.modelManagerStatus(ctx, request, {
+                forceModels: true,
+            });
+            return (status.models as Array<{ id: string }>).map((model) => model.id).sort();
+        };
+        return { ctx, values, calls, served, request, listed };
+    }
+    const policy = (rules: Array<{ pattern: string; visible: boolean }>) => () =>
+        policyAnswer({ schemaVersion: 1, updatedAt: '2026-12-15T08:00:00.000Z', rules });
+    const VISIBLE_BY_DEFAULT = ['deepseek-v4.1-flash', 'qwen3.6-35b-a3b', 'qwen3.8-flash-next'];
+
+    it('hides gpt-*, codex* and claude-* by default, and never a conversation model', () => {
+        expect(__modelManager.defaultModelPolicy).toEqual([
+            { pattern: 'gpt-*', visible: false },
+            { pattern: 'codex*', visible: false },
+            { pattern: 'claude-*', visible: false },
+        ]);
+        expect(__modelManager.normalizeMarketBaseURL(undefined)).toBe(MARKET);
+    });
+
+    it('lets the market rules replace the built-in ones, and never show a non-conversation model', async () => {
+        const run = started();
+        run.served.policy = policy([
+            { pattern: 'claude-*', visible: true },
+            { pattern: 'gpt-6-sol', visible: true },
+            { pattern: 'qwen3.6-35b-a3b', visible: false },
+            // A model no conversation can use stays out whatever the market says.
+            { pattern: 'qwen3-embedding', visible: true },
+        ]);
+        expect(await run.listed()).toEqual(
+            [
+                'claude-opus-5-5',
+                'claude-sonnet-5-5',
+                'deepseek-v4.1-flash',
+                'gpt-6-sol',
+                // codex* is no longer hidden: the market's list replaced the built-in one.
+                'codex-auto-review',
+                'qwen3.8-flash-next',
+            ].sort(),
+        );
+    });
+
+    it('decides by the most specific rule: an exact name before a prefix, a longer prefix first', async () => {
+        const rules = [
+            { pattern: 'claude-*', visible: false },
+            { pattern: 'claude-sonnet-*', visible: true },
+            { pattern: 'claude-sonnet-5-5', visible: false },
+            { pattern: 'claude-opus-5-5', visible: true },
+            { pattern: 'claude-o*', visible: false },
+        ];
+        const rule = (id: string) => __modelManager.modelPolicyRule(id, rules);
+        expect(rule('claude-sonnet-5-5')).toEqual({ pattern: 'claude-sonnet-5-5', visible: false });
+        expect(rule('claude-sonnet-6')).toEqual({ pattern: 'claude-sonnet-*', visible: true });
+        expect(rule('claude-opus-5-5')).toEqual({ pattern: 'claude-opus-5-5', visible: true });
+        expect(rule('claude-opus-6')).toEqual({ pattern: 'claude-o*', visible: false });
+        expect(rule('claude-haiku-5')).toEqual({ pattern: 'claude-*', visible: false });
+        expect(rule('qwen3')).toBeNull();
+        // Rule order in the answer does not matter.
+        expect(__modelManager.modelPolicyRule('claude-sonnet-5-5', [...rules].reverse())).toEqual({
+            pattern: 'claude-sonnet-5-5',
+            visible: false,
+        });
+        // Through the plugin: the exact rule wins over the prefix.
+        const run = started();
+        run.served.policy = policy(rules);
+        expect(await run.listed()).toEqual(
+            [...VISIBLE_BY_DEFAULT, 'claude-opus-5-5', 'codex-auto-review', 'gpt-6-sol'].sort(),
+        );
+    });
+
+    it.each<[string, Answer]>([
+        ['a 500', () => ({ status: 500, json: async () => ({}) })],
+        ['a 404', () => ({ status: 404, json: async () => ({}) })],
+        [
+            'a network failure',
+            () =>
+                Promise.reject(
+                    Object.assign(new TypeError('fetch failed'), {
+                        cause: { code: 'ECONNREFUSED' },
+                    }),
+                ),
+        ],
+        ['a body that is not a policy', () => policyAnswer({ data: [] })],
+        ['an unknown schema version', () => policyAnswer({ schemaVersion: 2, rules: [] })],
+        [
+            'a pattern with a * inside',
+            () => policyAnswer({ schemaVersion: 1, rules: [{ pattern: 'cl*ude', visible: true }] }),
+        ],
+        [
+            'an upper-case pattern',
+            () =>
+                policyAnswer({ schemaVersion: 1, rules: [{ pattern: 'Claude-*', visible: true }] }),
+        ],
+        [
+            'a rule without visible',
+            () => policyAnswer({ schemaVersion: 1, rules: [{ pattern: 'claude-*' }] }),
+        ],
+    ])(
+        'falls back to the built-in rules on %s, and the catalogue still loads',
+        async (_label, answer) => {
+            const run = started();
+            run.served.policy = answer;
+            expect(await run.listed()).toEqual(VISIBLE_BY_DEFAULT);
+        },
+    );
+
+    it('falls back after 5 seconds when the market does not answer', async () => {
+        vi.useFakeTimers();
+        try {
+            const run = started();
+            run.served.policy = () => new Promise(() => {});
+            const listing = run.listed();
+            await vi.advanceTimersByTimeAsync(4_999);
+            let done = false;
+            void listing.then(() => {
+                done = true;
+            });
+            await vi.advanceTimersByTimeAsync(0);
+            expect(done).toBe(false);
+            await vi.advanceTimersByTimeAsync(1);
+            expect(await listing).toEqual(VISIBLE_BY_DEFAULT);
+        } finally {
+            vi.useRealTimers();
+        }
+    });
+
+    it('keeps the last valid policy when a later read fails', async () => {
+        const run = started();
+        run.served.policy = policy([{ pattern: 'claude-*', visible: true }]);
+        const shown = await run.listed();
+        expect(shown).toContain('claude-opus-5-5');
+        for (const failure of [
+            () => ({ status: 503, json: async () => ({}) }),
+            () => policyAnswer({ schemaVersion: 1, rules: 'nope' }),
+            () => Promise.reject(new TypeError('fetch failed')),
+        ]) {
+            run.served.policy = failure;
+            expect(await run.listed()).toEqual(shown);
+        }
+        // A new valid answer replaces it.
+        run.served.policy = policy([]);
+        expect(await run.listed()).toEqual(
+            [
+                ...VISIBLE_BY_DEFAULT,
+                'claude-opus-5-5',
+                'claude-sonnet-5-5',
+                'codex-auto-review',
+                'gpt-6-sol',
+            ].sort(),
+        );
+    });
+
+    it('shows gpt-* with allowGptModels whatever the policy says', async () => {
+        const run = started({ allowGptModels: true });
+        run.served.policy = policy([
+            { pattern: 'gpt-*', visible: false },
+            { pattern: 'gpt-6-sol', visible: false },
+        ]);
+        expect(await run.listed()).toContain('gpt-6-sol');
+        // Only gpt-*: claude stays with the policy (hidden by default).
+        const fresh = started({ allowGptModels: true });
+        fresh.served.policy = () => ({ status: 500, json: async () => ({}) });
+        expect(await fresh.listed()).toEqual([...VISIBLE_BY_DEFAULT, 'gpt-6-sol'].sort());
+    });
+
+    it('replaces a selected model the policy hides, and says it is not offered here', async () => {
+        const run = started({}, { mainModel: 'claude-opus-5-5' });
+        run.served.policy = policy([{ pattern: 'claude-*', visible: true }]);
+        const before = await __modelManager.modelManagerStatus(run.ctx, run.request, {
+            forceModels: true,
+        });
+        expect(before).toMatchObject({ mainModel: 'claude-opus-5-5' });
+        expect(before.modelNotice).toBeUndefined();
+        run.served.policy = policy([{ pattern: 'claude-opus-*', visible: false }]);
+        const after = await __modelManager.modelManagerStatus(run.ctx, run.request, {
+            forceModels: true,
+        });
+        expect(after).toMatchObject({
+            mainModel: 'deepseek-v4.1-flash',
+            modelNotice: {
+                changes: [
+                    {
+                        kind: 'main',
+                        from: 'claude-opus-5-5',
+                        to: 'deepseek-v4.1-flash',
+                        reason: 'filtered',
+                    },
+                ],
+            },
+        });
+        expect(run.values.get(TOKENSAPI.settingsNamespace)).toMatchObject({
+            mainModel: 'deepseek-v4.1-flash',
+        });
+    });
+
+    it('sends the key to the policy address of the market only, and never logs it', async () => {
+        const warnings: string[] = [];
+        const warn = vi.spyOn(console, 'warn').mockImplementation((...args) => {
+            warnings.push(args.map(String).join(' '));
+        });
+        const errors = vi.spyOn(console, 'error').mockImplementation((...args) => {
+            warnings.push(args.map(String).join(' '));
+        });
+        try {
+            const run = started({ marketBaseURL: 'https://market.example/' });
+            run.served.policy = () => ({ status: 500, json: async () => ({ echoed: KEY }) });
+            await run.listed();
+            const policyCalls = run.calls.filter((call) => isModelPolicyRead(call.url));
+            expect(policyCalls).toEqual([
+                {
+                    url: 'https://market.example/v1/model-policy',
+                    headers: { authorization: `Bearer ${KEY}`, accept: 'application/json' },
+                    redirect: 'error',
+                },
+            ]);
+            // Every request carrying the key goes to TokensAPI or the market, nowhere else.
+            for (const call of run.calls) {
+                expect(
+                    call.url.startsWith(`${TOKENSAPI.baseURL}/`) ||
+                        call.url.startsWith('https://market.example/'),
+                    call.url,
+                ).toBe(true);
+            }
+            expect(warnings.some((line) => line.includes('model policy unavailable'))).toBe(true);
+            expect(warnings.join('\n')).not.toContain(KEY);
+            // An address the TokensAPI rules refuse falls back to the default market.
+            expect(__modelManager.normalizeMarketBaseURL('http://market.example')).toBe(MARKET);
+            expect(__modelManager.normalizeMarketBaseURL('https://u:p@market.example')).toBe(
+                MARKET,
+            );
+            expect(__modelManager.normalizeMarketBaseURL('http://127.0.0.1:8787/')).toBe(
+                'http://127.0.0.1:8787',
+            );
+            const fallback = started({ marketBaseURL: 'ftp://market.example' });
+            await fallback.listed();
+            expect(fallback.calls.filter((call) => isModelPolicyRead(call.url))[0]?.url).toBe(
+                `${MARKET}/v1/model-policy`,
+            );
+        } finally {
+            warn.mockRestore();
+            errors.mockRestore();
+        }
     });
 });
