@@ -37,6 +37,9 @@ export const BUILTIN_VISION_MODEL_PATTERNS = Object.freeze([
   'grok-4*',
   'grok-2-vision*',
   'internvl*',
+  // TokensAPI's router model, exact id only (no wildcard): verified on dev
+  // TokensAPI 2026-12-14 to read images itself (T0141).
+  'auto',
 ])
 
 // Text-only product routes that are verified even though the current

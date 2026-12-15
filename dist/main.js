@@ -45,7 +45,10 @@ const BUILTIN_VISION_MODEL_PATTERNS = Object.freeze([
   "llama-3.2-*vision*",
   "grok-4*",
   "grok-2-vision*",
-  "internvl*"
+  "internvl*",
+  // TokensAPI's router model, exact id only (no wildcard): verified on dev
+  // TokensAPI 2026-12-14 to read images itself (T0141).
+  "auto"
 ]);
 function globMatch$1(pattern, value) {
   const regex = pattern.split(/([*?])/).map((part) => {

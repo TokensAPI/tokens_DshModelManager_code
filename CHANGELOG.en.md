@@ -9,6 +9,7 @@ English release notes. The same entries in Chinese are in `CHANGELOG.md`.
 - `auto` appears in the model menu and can be selected. It uses the context and output limits TokensAPI publishes, and 256K context / 32K output when none are published. Switching between `auto` and other models in a conversation keeps the context bar on the current model's own size, and opening such a conversation does not freeze.
 - Picking a model in the composer no longer records an image handling mode for an undeclared model; only a choice made on the settings page is recorded.
 - On the first start after the update, the "vision model reads images first" handling that earlier versions recorded on their own for undeclared models (such as glm-5.3) is cleared once, so those models read images themselves. The old records cannot tell a choice made on the settings page from an automatic one, so all of them are cleared; if a model really needs the vision model, choose it again on the settings page after updating and it stays.
+- `auto` is now on the built-in list of models that read images (verified on 2026-12-14), so it no longer relies on the "undeclared means image-capable" default. Only the exact name `auto` matches; no other model is caught by it.
 
 ## 0.2.35 - 2026-12-14
 

@@ -16,6 +16,7 @@ import {
     volatileSchemastery,
     // @ts-expect-error The DSH entry is deliberately dependency-free plain JS.
 } from '../dsh/index.js';
+import { builtinModelVisionMode } from '../dsh/modelCapabilities.js';
 import { resolveProviderSettings } from './config.ts';
 
 interface CredentialHarness {
@@ -5135,6 +5136,9 @@ describe('undeclared models default to native images (T0141)', () => {
             'gemini',
         ],
     };
+    // A router model with the same bare shape that is not on the built-in
+    // list: the case the default rule and the image fallback are for.
+    const ROUTER = { ...AUTO, id: 'router-preview' };
     const CATALOGUE = [
         {
             id: 'deepseek-v4.1-flash',
@@ -5143,6 +5147,7 @@ describe('undeclared models default to native images (T0141)', () => {
         },
         { id: 'qwen3.8-flash-next', supported_endpoint_types: ['openai'] },
         AUTO,
+        ROUTER,
         // A model that says it reads text only, and one that says it reads images.
         { id: 'plain-text-chat', input_modalities: ['text'], supported_endpoint_types: ['openai'] },
         {
@@ -5290,8 +5295,15 @@ describe('undeclared models default to native images (T0141)', () => {
         const status = await __modelManager.modelManagerStatus(run.ctx, response);
         expect(status.models).toEqual(
             expect.arrayContaining([
+                // The catalogue declares nothing for auto: the built-in list
+                // decides it, not the default rule.
                 expect.objectContaining({
                     id: 'auto',
+                    visionMode: 'native',
+                    visionCapabilitySource: 'builtin',
+                }),
+                expect.objectContaining({
+                    id: 'router-preview',
                     visionMode: 'native',
                     visionCapabilitySource: 'default',
                 }),
@@ -5345,6 +5357,38 @@ describe('undeclared models default to native images (T0141)', () => {
         ]);
     });
 
+    it('reads auto from the built-in list, not the default rule', async () => {
+        // Verified on dev TokensAPI 2026-12-14: auto reads images itself. Only
+        // the exact id is listed, never anything that merely contains it.
+        expect(builtinModelVisionMode('auto')).toBe('native');
+        expect(builtinModelVisionMode('tokensapi/auto')).toBe('native');
+        for (const near of ['auto-x', 'autopilot', 'gpt-auto', 'Auto2']) {
+            expect(builtinModelVisionMode(near), near).toBe('unknown');
+        }
+        const run = started();
+        const status = await __modelManager.modelManagerStatus(run.ctx, response);
+        // The catalogue entry declares nothing, yet the source is the list.
+        expect(status.models.find((model: { id: string }) => model.id === 'auto')).toMatchObject({
+            visionMode: 'native',
+            visionCapabilitySource: 'builtin',
+        });
+        await expect(
+            __modelManager.resolveManagedMainRoute(run.ctx, 'auto'),
+        ).resolves.toMatchObject({
+            provider: TOKENSAPI.providerId,
+            visionMode: 'native',
+            input: ['text', 'image'],
+        });
+        // Known, not guessed: the refused-image fallback is not armed for it.
+        expect(
+            __modelManager.imageFallbackApplies(run.ctx, {
+                provider: TOKENSAPI.providerId,
+                model: 'auto',
+                messages: [{ role: 'user', content: [{ type: 'image', attachment: { id: 'x' } }] }],
+            }),
+        ).toBe(false);
+    });
+
     it('keeps each model its own window while switching auto, qwen and deepseek-v4.1 back and forth', async () => {
         const run = started();
         await __modelManager.modelManagerStatus(run.ctx, response);
@@ -5392,7 +5436,7 @@ describe('undeclared models default to native images (T0141)', () => {
             const run = started();
             await __modelManager.modelManagerStatus(run.ctx, response);
             await withFakeVision(async () => {
-                const first = await run.call('auto', refusal(message));
+                const first = await run.call('router-preview', refusal(message));
                 expect(first.error).toBeUndefined();
                 // The caller sees only the bridged answer: no refusal, no held usage.
                 expect(first.chunks.map((chunk) => chunk.type)).toEqual([
@@ -5412,12 +5456,12 @@ describe('undeclared models default to native images (T0141)', () => {
                 );
                 expect(run.resent[0]).toMatchObject({
                     provider: TOKENSAPI.providerId,
-                    model: 'auto',
+                    model: 'router-preview',
                 });
 
                 // Remembered: the next image request skips the refused attempt.
                 const attempts = { count: 0 };
-                const second = await run.call('auto', answered(attempts));
+                const second = await run.call('router-preview', answered(attempts));
                 expect(attempts.count).toBe(0);
                 expect(run.resent).toHaveLength(2);
                 expect(second.chunks.at(-1)).toEqual({ type: 'finish', reason: { kind: 'stop' } });
@@ -5430,7 +5474,7 @@ describe('undeclared models default to native images (T0141)', () => {
         await __modelManager.modelManagerStatus(run.ctx, response);
         await withFakeVision(async () => {
             const attempts = { count: 0 };
-            const ok = await run.call('auto', answered(attempts));
+            const ok = await run.call('router-preview', answered(attempts));
             expect(attempts.count).toBe(1);
             expect(ok.chunks.map((chunk) => chunk.type)).toEqual([
                 'block-start',
@@ -5447,7 +5491,7 @@ describe('undeclared models default to native images (T0141)', () => {
                 },
                 { code: 'INVALID_REQUEST', message: '413 image too large', offloadImages: 1 },
             ]) {
-                const result = await run.call('auto', async function* () {
+                const result = await run.call('router-preview', async function* () {
                     yield { type: 'finish', reason: { kind: 'error', failure } };
                 });
                 expect(result.chunks).toEqual([
@@ -5459,15 +5503,21 @@ describe('undeclared models default to native images (T0141)', () => {
     });
 
     it('never retries a model that declares images, a recorded choice, or a call without images', async () => {
-        // 'auto' carries a mode the user chose on the settings page.
-        const run = started({ visionModeByModel: { auto: 'native' } });
+        // 'router-preview' carries a mode the user chose on the settings page;
+        // 'auto' is on the built-in list.
+        const run = started({ visionModeByModel: { 'router-preview': 'native' } });
         await __modelManager.modelManagerStatus(run.ctx, response);
         const failure = {
             code: 'INVALID_REQUEST',
             message: 'image_url is only supported by certain models',
         };
         await withFakeVision(async () => {
-            for (const model of ['declared-vision-chat', 'deepseek-v4.1-flash', 'auto']) {
+            for (const model of [
+                'declared-vision-chat',
+                'deepseek-v4.1-flash',
+                'auto',
+                'router-preview',
+            ]) {
                 const result = await run.call(model, async function* () {
                     yield { type: 'finish', reason: { kind: 'error', failure } };
                 });
@@ -5482,14 +5532,14 @@ describe('undeclared models default to native images (T0141)', () => {
         expect(
             __modelManager.imageFallbackApplies(textOnly.ctx, {
                 provider: TOKENSAPI.providerId,
-                model: 'auto',
+                model: 'router-preview',
                 messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
             }),
         ).toBe(false);
         expect(
             __modelManager.imageFallbackApplies(textOnly.ctx, {
                 provider: TOKENSAPI.providerId,
-                model: 'auto',
+                model: 'router-preview',
                 messages: [{ role: 'user', content: [{ type: 'image', attachment: { id: 'x' } }] }],
             }),
         ).toBe(true);
@@ -5508,7 +5558,7 @@ describe('undeclared models default to native images (T0141)', () => {
         const save = (visionMode: string) =>
             __modelManager.setManagedModels(
                 run.ctx,
-                { mainModel: 'auto', visionModel: 'qwen3.8-flash-next', visionMode },
+                { mainModel: 'router-preview', visionModel: 'qwen3.8-flash-next', visionMode },
                 response,
             );
         await save('');
@@ -5517,13 +5567,13 @@ describe('undeclared models default to native images (T0141)', () => {
                 string,
                 string
             >,
-        ).not.toHaveProperty('auto');
+        ).not.toHaveProperty('router-preview');
         await save('bridge');
         expect(run.values.get(TOKENSAPI.settingsNamespace)).toMatchObject({
-            visionModeByModel: { auto: 'bridge' },
+            visionModeByModel: { 'router-preview': 'bridge' },
         });
         await expect(
-            __modelManager.resolveManagedMainRoute(run.ctx, 'auto'),
+            __modelManager.resolveManagedMainRoute(run.ctx, 'router-preview'),
         ).resolves.toMatchObject({
             provider: TOKENSAPI.agentProviderId,
             visionMode: 'bridge',
@@ -5532,17 +5582,19 @@ describe('undeclared models default to native images (T0141)', () => {
         // A composer pick keeps the recorded choice.
         await __modelManager.selectMainModel(
             run.ctx,
-            { provider: TOKENSAPI.providerId, model: 'auto' },
+            { provider: TOKENSAPI.providerId, model: 'router-preview' },
             response,
         );
         expect(run.values.get(TOKENSAPI.settingsNamespace)).toMatchObject({
-            visionModeByModel: { auto: 'bridge' },
+            visionModeByModel: { 'router-preview': 'bridge' },
         });
     });
 
     it('clears a pre-T0141 bridge record once and keeps one recorded after it (namespace settings)', async () => {
         // Saved before the revision existed: the bridge goes, the rest stays.
-        const old = started({ visionModeByModel: { auto: 'bridge', 'glm-5.3': 'bridge' } });
+        const old = started({
+            visionModeByModel: { 'router-preview': 'bridge', 'glm-5.3': 'bridge' },
+        });
         await __modelManager.modelManagerStatus(old.ctx, response);
         expect(old.values.get(TOKENSAPI.settingsNamespace)).toMatchObject({
             mainModel: 'deepseek-v4.1-flash',
@@ -5550,7 +5602,7 @@ describe('undeclared models default to native images (T0141)', () => {
             settingsVersion: 1,
         });
         await expect(
-            __modelManager.resolveManagedMainRoute(old.ctx, 'auto'),
+            __modelManager.resolveManagedMainRoute(old.ctx, 'router-preview'),
         ).resolves.toMatchObject({ visionMode: 'native', input: ['text', 'image'] });
 
         // Namespace saves merge patches, so the revision is written even when
@@ -5558,14 +5610,17 @@ describe('undeclared models default to native images (T0141)', () => {
         const fresh = started();
         await __modelManager.modelManagerStatus(fresh.ctx, response);
         expect(fresh.values.get(TOKENSAPI.settingsNamespace)).toMatchObject({ settingsVersion: 1 });
-        const chosen = started({ visionModeByModel: { auto: 'bridge' }, settingsVersion: 1 });
+        const chosen = started({
+            visionModeByModel: { 'router-preview': 'bridge' },
+            settingsVersion: 1,
+        });
         await __modelManager.modelManagerStatus(chosen.ctx, response);
         expect(chosen.values.get(TOKENSAPI.settingsNamespace)).toMatchObject({
-            visionModeByModel: { auto: 'bridge' },
+            visionModeByModel: { 'router-preview': 'bridge' },
             settingsVersion: 1,
         });
         await expect(
-            __modelManager.resolveManagedMainRoute(chosen.ctx, 'auto'),
+            __modelManager.resolveManagedMainRoute(chosen.ctx, 'router-preview'),
         ).resolves.toMatchObject({ visionMode: 'bridge', input: ['text'] });
     });
 });

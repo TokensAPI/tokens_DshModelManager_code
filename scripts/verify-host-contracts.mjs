@@ -1385,7 +1385,8 @@ test(
         const listed = status.body.models.find((model) => model.id === 'auto');
         assert.ok(listed, 'the settings list must offer auto');
         assert.equal(listed.visionMode, 'native');
-        assert.equal(listed.visionCapabilitySource, 'default');
+        // On the built-in list since T0141 (verified on dev 2026-12-14).
+        assert.equal(listed.visionCapabilitySource, 'builtin');
         if (host.line !== '0.1') {
             const route = host.ctx.settings.describe().find((row) => row?.ns === 'llm-pi-ai')?.value
                 ?.providers?.[UPSTREAM];
@@ -1449,12 +1450,14 @@ test(
     'HOST-044 an undeclared model that refuses an image gets it once more through the vision bridge, and the user sees only the answer',
     options,
     async (t) => {
-        // T0141. `auto` declares no input modalities, so its images go to it
-        // directly. When TokensAPI answers that with a 400 "image not supported"
+        // T0141. A router model that declares no input modalities and is not on
+        // the built-in list (`auto` is, since it was verified on dev), so its
+        // images go to it directly. When TokensAPI answers that with a 400 "image not supported"
         // the plugin, on the Host's llm/stream waterfall, reads the image with
         // the vision model and sends the same call again as text. Everything is
         // the real Host (attachment store, llm service, pi-ai over real HTTP);
         // TokensAPI is a loopback stand-in and the vision engine is a stub CLI.
+        const ROUTER = 'router-preview';
         const host = await liveHost(t);
         const manager = host.plugin.__modelManager;
         const chats = [];
@@ -1514,7 +1517,7 @@ test(
                             supported_endpoint_types: ['openai'],
                         },
                         {
-                            id: 'auto',
+                            id: ROUTER,
                             object: 'model',
                             owned_by: 'custom',
                             supported_endpoint_types: [
@@ -1546,9 +1549,9 @@ test(
             'TOKENSAPI_API_KEY_VERIFIED_SHA256',
             manager.managedCredentialFingerprint(key),
         );
-        await until('the catalogue to list auto', async () =>
+        await until('the catalogue to list the router model', async () =>
             (await hostRequest(host, '/tokens/model-manager')).body?.models?.some(
-                (model) => model.id === 'auto',
+                (model) => model.id === ROUTER,
             ),
         );
         // The settings page's own save; visionMode '' is what it sends for an
@@ -1558,16 +1561,16 @@ test(
             headers: { 'content-type': 'application/json' },
             body: JSON.stringify({
                 baseURL: `${origin}/v1`,
-                mainModel: 'auto',
+                mainModel: ROUTER,
                 visionModel: MAIN_MODEL,
                 visionMode: '',
             }),
         });
         assert.equal(saved.status, 200, saved.text);
-        const auto = saved.body.models.find((model) => model.id === 'auto');
-        assert.equal(auto?.visionMode, 'native');
-        assert.equal(auto?.visionCapabilitySource, 'default');
-        await until('pi-ai to serve auto from the stand-in', async () => {
+        const router = saved.body.models.find((model) => model.id === ROUTER);
+        assert.equal(router?.visionMode, 'native');
+        assert.equal(router?.visionCapabilitySource, 'default');
+        await until('pi-ai to serve the router model from the stand-in', async () => {
             try {
                 const route = host.ctx.settings.describe().find((row) => row?.ns === 'llm-pi-ai')
                     ?.value?.providers?.[UPSTREAM];
@@ -1607,7 +1610,7 @@ test(
             try {
                 for await (const chunk of host.ctx.llm.stream({
                     provider: UPSTREAM,
-                    model: 'auto',
+                    model: ROUTER,
                     messages: [
                         createUserMessage({
                             content: [
@@ -1641,8 +1644,8 @@ test(
         assert.deepEqual(
             chats.map(({ model, hasImage }) => ({ model, hasImage })),
             [
-                { model: 'auto', hasImage: true },
-                { model: 'auto', hasImage: false },
+                { model: ROUTER, hasImage: true },
+                { model: ROUTER, hasImage: false },
             ],
         );
         assert.ok(
@@ -1654,7 +1657,7 @@ test(
         assert.equal(second.at(-1)?.reason?.kind, 'stop');
         assert.deepEqual(
             chats.slice(2).map(({ model, hasImage }) => ({ model, hasImage })),
-            [{ model: 'auto', hasImage: false }],
+            [{ model: ROUTER, hasImage: false }],
         );
         t.diagnostic(
             `chat requests: ${chats.map((chat) => (chat.hasImage ? 'image' : 'text')).join(', ')}`,
